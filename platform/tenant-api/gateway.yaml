@@ -1,0 +1,55 @@
+# Public entry point for client clusters' Kubernetes APIs:
+#   https://api.<cluster>.<client>.example.com:6443
+# The router forwards public TCP 6443 to this Gateway (10.10.2.23). It
+# passes TLS through untouched and picks the cluster by SNI hostname, so each
+# client still authenticates against its own API server; nothing is decrypted
+# here. The cluster-provisioner operator creates one TLSRoute per cluster in
+# the client's namespace (labelled platform.example.com/tenant).
+#
+# Why not 443: the public IP's 443 already goes to the public-web Gateway,
+# and Cilium can neither mix TLS passthrough with HTTPS listeners on one port
+# (it unprograms all of them) nor chain one Gateway into another.
+#
+# DNS: external-dns creates api.<cluster>.<client>.example.com as a CNAME to
+# edge.example.com, which platform/ddns keeps on the current public IP.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: tenant-api
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: tenant-api
+  namespace: tenant-api
+  annotations:
+    external-dns.alpha.kubernetes.io/target: edge.example.com
+spec:
+  gatewayClassName: cilium
+  # BGP advertises only LoadBalancer Services with this label (platform/cilium).
+  infrastructure:
+    labels:
+      cilium.io/ingress: "true"
+  addresses:
+    - type: IPAddress
+      value: 10.10.2.23
+  listeners:
+    # Client cluster APIs. Only the operator creates TLSRoutes in client
+    # namespaces (vclusters do not sync TLSRoutes to the host).
+    - name: kube-api
+      protocol: TLS
+      port: 6443
+      hostname: "*.example.com"
+      tls:
+        mode: Passthrough
+      allowedRoutes:
+        kinds:
+          - kind: TLSRoute
+        namespaces:
+          from: Selector
+          selector:
+            matchExpressions:
+              - key: platform.example.com/tenant
+                operator: Exists

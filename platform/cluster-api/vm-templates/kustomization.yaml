@@ -1,0 +1,9 @@
+# Proxmox VM templates (Argo CD app "vm-templates"). The CronJobs are suspended
+# templates: start a run with Argo CD's "Create Job" action (README.md).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - namespace.yaml
+  - image-builder-proxmox.sealedsecret.yaml
+  - talos-template.yaml
+  - ubuntu-build.yaml

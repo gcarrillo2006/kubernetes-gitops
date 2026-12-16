@@ -1,0 +1,102 @@
+# Nightly pg_dump of gitea-db onto kube-agent-gpu-02's local disk (TopoLVM).
+# gpu-02 runs neither database instance (agent-01/02) and is not the NFS
+# server, so losing either of those leaves the dumps intact. If gpu-02 is
+# offline at 03:30 the run waits up to an hour (startingDeadlineSeconds), then
+# is skipped until the next night. Keeps 14 days, and always the newest 7.
+#
+# Restore (into an empty database, Gitea scaled to 0):
+#   pg_restore --clean --if-exists --no-owner -d gitea /backups/daily-gitea-<ts>.dump
+# NOTE: the StorageClass reclaims with Delete: deleting this PVC deletes the dumps.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: gitea-db-backups
+  namespace: gitea
+spec:
+  storageClassName: topolvm-provisioner
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 5Gi
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: gitea-db-backup
+  namespace: gitea
+spec:
+  schedule: "30 3 * * *"
+  timeZone: "Europe/Madrid"
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 3600
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      activeDeadlineSeconds: 1800
+      ttlSecondsAfterFinished: 604800
+      template:
+        metadata:
+          labels:
+            app: gitea-db-backup
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          nodeSelector:
+            kubernetes.io/hostname: kube-agent-gpu-02
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            fsGroup: 10001
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: dump
+              image: ghcr.io/cloudnative-pg/postgresql:18.7-standard-trixie
+              command:
+                - sh
+                - -c
+                - |
+                  set -e
+                  umask 077
+                  f=/backups/daily-gitea-$(date -u +%Y%m%dT%H%M%SZ).dump
+                  trap 'rm -f "$f.partial"' EXIT
+                  pg_dump --format=custom --no-owner --file="$f.partial" gitea
+                  pg_restore --list "$f.partial" > /dev/null
+                  mv "$f.partial" "$f"
+                  echo "backup ok: $f $(du -h "$f" | cut -f1) $(pg_restore --list "$f" | grep -c 'TABLE DATA') tables"
+                  ls -1t /backups/daily-gitea-*.dump | tail -n +8 | while read -r old; do
+                    if [ -n "$(find "$old" -mtime +14)" ]; then rm -f "$old" && echo "removed $old"; fi
+                  done
+                  echo "kept: $(ls -1 /backups/daily-gitea-*.dump | wc -l) dumps, $(du -sh /backups | cut -f1) in total"
+              env:
+                - name: HOME
+                  value: /tmp
+                - name: PGHOST
+                  value: gitea-db-rw
+                - name: PGSSLMODE
+                  value: require
+                - name: PGUSER
+                  valueFrom: {secretKeyRef: {name: gitea-db-app, key: username}}
+                - name: PGPASSWORD
+                  valueFrom: {secretKeyRef: {name: gitea-db-app, key: password}}
+              resources:
+                requests: { cpu: 50m, memory: 64Mi }
+                limits: { memory: 512Mi }
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities: {drop: ["ALL"]}
+              volumeMounts:
+                - name: backups
+                  mountPath: /backups
+                - name: tmp
+                  mountPath: /tmp
+          volumes:
+            - name: tmp
+              emptyDir: {sizeLimit: 256Mi}
+            - name: backups
+              persistentVolumeClaim:
+                claimName: gitea-db-backups

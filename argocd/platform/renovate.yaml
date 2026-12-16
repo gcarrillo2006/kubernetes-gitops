@@ -1,0 +1,23 @@
+# Wave 1: self-hosted Renovate (dependency update PRs for all infrastructure repos).
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: renovate
+  namespace: argocd
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
+spec:
+  project: platform
+  source:
+    repoURL: https://git.example.com/infrastructure/kubernetes.git
+    targetRevision: main
+    path: platform/renovate
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: renovate
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - ServerSideApply=true

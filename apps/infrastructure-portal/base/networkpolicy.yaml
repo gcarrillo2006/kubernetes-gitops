@@ -1,0 +1,28 @@
+# The portal takes traffic only from the Gateway and talks only to what it
+# needs: its database, Gitea, the Kubernetes API (read-only RBAC), DNS, and
+# HTTPS/SMTP on the internet (Stripe, the mail provider).
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: infrastructure-portal
+  namespace: infrastructure-portal
+spec:
+  endpointSelector:
+    matchLabels: { app: infrastructure-portal }
+  ingress:
+    - fromEntities: [ingress, host, remote-node]
+      toPorts: [{ ports: [{ port: "8080", protocol: TCP }] }]
+  egress:
+    - toEndpoints:
+        - matchLabels: { io.kubernetes.pod.namespace: kube-system, k8s-app: kube-dns }
+      toPorts: [{ ports: [{ port: "53", protocol: UDP }, { port: "53", protocol: TCP }] }]
+    - toEndpoints:
+        - matchLabels: { io.kubernetes.pod.namespace: infrastructure-portal, cnpg.io/cluster: portal-db }
+      toPorts: [{ ports: [{ port: "5432", protocol: TCP }] }]
+    - toEndpoints:
+        - matchLabels: { io.kubernetes.pod.namespace: gitea, app.kubernetes.io/name: gitea }
+      toPorts: [{ ports: [{ port: "3000", protocol: TCP }] }]
+    - toEntities: [kube-apiserver]
+      toPorts: [{ ports: [{ port: "6443", protocol: TCP }] }]
+    - toEntities: [world]
+      toPorts: [{ ports: [{ port: "443", protocol: TCP }, { port: "587", protocol: TCP }, { port: "465", protocol: TCP }] }]

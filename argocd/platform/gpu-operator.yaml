@@ -1,0 +1,32 @@
+# Wave 2: NVIDIA GPU operator
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: gpu-operator
+  namespace: argocd
+  annotations:
+    argocd.argoproj.io/sync-wave: "2"
+spec:
+  project: platform
+  sources:
+    - repoURL: https://helm.ngc.nvidia.com/nvidia
+      chart: gpu-operator
+      targetRevision: v26.7.1
+      helm:
+        releaseName: gpu-operator-1785543917
+        valueFiles:
+          - $values/platform/gpu-operator/gpu-operator-values.yaml
+    - repoURL: https://git.example.com/infrastructure/kubernetes.git
+      targetRevision: main
+      ref: values
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: gpu-operator
+  # selfHeal reverts changes made outside Git. No prune: removing a manifest
+  # from Git leaves the object running until it is deleted on purpose.
+  syncPolicy:
+    automated:
+      selfHeal: true
+      prune: false
+    syncOptions:
+      - ServerSideApply=true

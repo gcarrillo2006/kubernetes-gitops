@@ -1,0 +1,23 @@
+cert-manager:
+  enabled: false
+controller:
+  prometheus:
+    podMonitor:
+      enabled: true
+lvmd:
+  deviceClasses:
+  - default: true
+    name: hdd-pool
+    volume-group: topolvm-vg
+  managed: true
+  nodeSelector:
+    storage: topolvm-capable
+  prometheus:
+    podMonitor:
+      enabled: true
+node:
+  nodeSelector:
+    storage: topolvm-capable
+  prometheus:
+    podMonitor:
+      enabled: true

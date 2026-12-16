@@ -1,0 +1,109 @@
+// Grafana Alloy configuration for the THREE EXTERNAL ETCD HOSTS
+// (10.10.4.11, 10.10.4.12, 10.10.4.13).
+//
+// This does NOT run in Kubernetes. etcd for this cluster is external - there
+// are no etcd pods - so the in-cluster Alloy DaemonSet cannot see its logs.
+// This file runs as a systemd service on each etcd machine and pushes that
+// machine's journal into the cluster's Loki.
+//
+// Install steps are in ../README.md. Before using it, check the two values
+// marked ADJUST below against the actual hosts - they are the only things
+// here that were not verified against a running system, because those hosts
+// are not reachable from the cluster or from the admin workstation.
+
+// ---------------------------------------------------------------------------
+// Source: the systemd journal
+// ---------------------------------------------------------------------------
+
+loki.source.journal "etcd" {
+  // Only forward entries written since Alloy started, plus whatever the
+  // cursor file says was already read. Without max_age a first start would
+  // ship the entire retained journal in one burst - easily hundreds of MB,
+  // and enough to trip Loki's ingestion_burst_size_mb.
+  max_age = "12h"
+
+  // Where the read cursor is kept, so a restart resumes instead of
+  // re-shipping. Must be on persistent disk, not /tmp.
+  path = "/var/lib/alloy/journal"
+
+  relabel_rules = discovery.relabel.etcd_journal.rules
+  forward_to    = [loki.write.cluster.receiver]
+
+  // Reads the whole journal; the unit filter is applied in the relabel block
+  // below so that non-etcd system messages (kernel, systemd itself) are still
+  // available - they are usually what explains an etcd problem.
+  labels = {
+    job = "etcd-host",
+  }
+}
+
+discovery.relabel "etcd_journal" {
+  targets = []
+
+  // Promote the journal fields worth querying on into Loki labels.
+  rule {
+    source_labels = ["__journal__systemd_unit"]
+    target_label  = "unit"
+  }
+  rule {
+    source_labels = ["__journal__hostname"]
+    target_label  = "host"
+  }
+  rule {
+    source_labels = ["__journal_priority_keyword"]
+    target_label  = "level"
+  }
+
+  // ADJUST #1: the unit name.
+  // This keeps only etcd's own unit plus a few that explain its behaviour.
+  // Confirm the real unit name on the hosts first:
+  //     systemctl list-units --type=service | grep -i etcd
+  // If etcd runs as a container rather than a unit (for example under
+  // containerd or Docker), drop this rule - the container's output still
+  // reaches the journal, but under a different unit name.
+  rule {
+    source_labels = ["__journal__systemd_unit"]
+    regex         = "(etcd|etcd-member|systemd-networkd|sshd)\\.service"
+    action        = "keep"
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Destination: the cluster's Loki
+// ---------------------------------------------------------------------------
+
+loki.write "cluster" {
+  endpoint {
+    // ADJUST #2: this address must be reachable FROM the etcd hosts.
+    //
+    // loki.example.com resolves only if these hosts use an internal resolver
+    // that knows it, or have it in /etc/hosts - there is deliberately no
+    // public DNS record. It points at the Cilium Gateway VIP 10.10.2.19.
+    //
+    // Verify before starting the service:
+    //     curl -sv https://loki.example.com/ready --resolve loki.example.com:443:10.10.2.19
+    //
+    // Connectivity in the other direction (cluster -> 10.10.4.0/24) is
+    // currently firewalled, so do not assume this direction is open. If it is
+    // not, that firewall rule is the blocker, not this config.
+    url = "https://loki.example.com/loki/api/v1/push"
+
+    // Loki runs single-tenant (auth_enabled: false) but still wants an org id.
+    tenant_id = "fake"
+  }
+
+  // The journal keeps buffering while Loki is unreachable, so a short cluster
+  // outage does not lose etcd logs - they arrive late instead.
+  wal {
+    enabled = true
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Alloy's own health
+// ---------------------------------------------------------------------------
+
+logging {
+  level  = "info"
+  format = "logfmt"
+}

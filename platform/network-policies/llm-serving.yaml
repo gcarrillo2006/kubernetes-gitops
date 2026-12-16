@@ -1,0 +1,68 @@
+# llm-serving: vLLM / llama.cpp (port 30000) and ComfyUI (8188) on the GPU nodes.
+# Written from the traffic Cilium recorded plus the known callers:
+#   in:  Cilium ingress (vllm/agent/comfyui.example.com), kubelet probes
+#        (host, remote-node), Prometheus (vLLM metrics on 30000),
+#        pods of this namespace
+#   out: DNS (cluster DNS, and 8.8.8.8 / 1.1.1.1 for vLLM and llama.cpp), HTTPS to the internet (HuggingFace weights, ComfyUI's pip and
+#        custom-node installs), pods of this namespace
+# The comfyui-idle-return CronJob also needs the Kubernetes API (second policy).
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: llm-serving
+  namespace: llm-serving
+spec:
+  endpointSelector: {}
+  ingress:
+    - fromEntities: [ingress, host, remote-node]
+      toPorts:
+        - ports:
+            - { port: "30000", protocol: TCP }
+            - { port: "8188", protocol: TCP }
+    - fromEndpoints:
+        - matchLabels:
+            io.kubernetes.pod.namespace: monitoring
+      toPorts:
+        - ports:
+            - { port: "30000", protocol: TCP }
+    - fromEndpoints:
+        - matchLabels:
+            io.kubernetes.pod.namespace: llm-serving
+  egress:
+    - toEndpoints:
+        - matchLabels:
+            io.kubernetes.pod.namespace: kube-system
+            k8s-app: kube-dns
+      toPorts:
+        - ports:
+            - { port: "53", protocol: UDP }
+            - { port: "53", protocol: TCP }
+    - toEndpoints:
+        - matchLabels:
+            io.kubernetes.pod.namespace: llm-serving
+    # vLLM and llama.cpp use public resolvers (dnsConfig 8.8.8.8, 1.1.1.1).
+    - toCIDR: [8.8.8.8/32, 1.1.1.1/32]
+      toPorts:
+        - ports:
+            - { port: "53", protocol: UDP }
+            - { port: "53", protocol: TCP }
+    - toEntities: [world]
+      toPorts:
+        - ports:
+            - { port: "443", protocol: TCP }
+---
+# comfyui-idle-return scales the ComfyUI Deployments back down through the API.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: comfyui-idle-return-api
+  namespace: llm-serving
+spec:
+  endpointSelector:
+    matchLabels:
+      io.cilium.k8s.policy.serviceaccount: comfyui-idle-return
+  egress:
+    - toEntities: [kube-apiserver]
+      toPorts:
+        - ports:
+            - { port: "6443", protocol: TCP }

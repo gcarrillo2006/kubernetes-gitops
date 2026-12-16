@@ -1,0 +1,14 @@
+# CAPA: provider "eks". EKS itself is on by default.
+# Secret capa-variables (not in Git) holds AWS_B64ENCODED_CREDENTIALS plus
+# EXP_MACHINE_POOL=true: it defaults to false in CAPA v2.13.1, and EKS
+# managed node groups (AWSManagedMachinePool) need it.
+apiVersion: operator.cluster.x-k8s.io/v1alpha2
+kind: InfrastructureProvider
+metadata:
+  name: aws
+  namespace: capa-system
+spec:
+  # renovate: datasource=docker depName=kubernetes-sigs/cluster-api-provider-aws packageName=registry.k8s.io/cluster-api-aws/cluster-api-aws-controller
+  version: v2.13.1
+  configSecret:
+    name: capa-variables

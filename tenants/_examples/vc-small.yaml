@@ -1,0 +1,11 @@
+# Small virtual cluster (vcluster) for a client that doesn't need its own
+# nodes yet: own API server, workloads on the shared nodes, quota by size.
+apiVersion: platform.example.com/v1alpha1
+kind: TenantCluster
+metadata:
+  name: vc-small
+spec:
+  provider: vcluster
+  kubernetesVersion: v1.35.12
+  vcluster:
+    size: small        # small | medium | large; can change later

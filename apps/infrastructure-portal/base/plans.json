@@ -1,0 +1,27 @@
+{
+  "kubernetesVersion": "v1.35.12",
+  "limits": { "vcluster": 10, "proxmox": 3 },
+  "dedicated": {
+    "vipStart": "10.10.0.10", "vipCount": 40,
+    "nodeStart": "10.10.0.50", "nodeBlockSize": 5, "nodeBlockCount": 40
+  },
+  "plans": [
+    { "key": "vc-small", "name": "vCluster Small", "provider": "vcluster", "vclusterSize": "small",
+      "priceCents": 900, "currency": "eur",
+      "description": "A virtual Kubernetes cluster, ready in about 2 minutes.",
+      "features": ["4 CPU / 8 GiB limits", "5 GiB storage", "Your own API endpoint"] },
+    { "key": "vc-medium", "name": "vCluster Medium", "provider": "vcluster", "vclusterSize": "medium",
+      "priceCents": 1900, "currency": "eur",
+      "description": "A virtual cluster with twice the Small resources.",
+      "features": ["8 CPU / 16 GiB limits", "10 GiB storage", "Your own API endpoint"] },
+    { "key": "vc-large", "name": "vCluster Large", "provider": "vcluster", "vclusterSize": "large",
+      "priceCents": 3900, "currency": "eur",
+      "description": "A virtual cluster with four times the Small resources.",
+      "features": ["16 CPU / 32 GiB limits", "20 GiB storage", "Your own API endpoint"] },
+    { "key": "dedicated-small", "name": "Dedicated Small", "provider": "proxmox",
+      "workerReplicas": 1, "workerCores": 2, "workerMemoryMiB": 4096, "workerDiskGiB": 40,
+      "priceCents": 4900, "currency": "eur",
+      "description": "A Talos Linux cluster on its own virtual machines.",
+      "features": ["1 control plane + 1 worker", "2 vCPU / 4 GiB per node", "40 GiB disk per node", "Nightly etcd backups"] }
+  ]
+}

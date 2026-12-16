@@ -1,0 +1,359 @@
+# Authelia - SSO / OpenID Connect provider for the cluster.
+#
+# Exposed at https://auth.example.com using the same pattern as
+# platform/registry/registry.yaml: a Cilium Gateway whose LoadBalancer VIP (from
+# cilium-ip-pool, 10.10.2.16/28) is BGP-advertised on the LAN only. The
+# external-dns annotation on the HTTPRoute publishes a DNS-only (not proxied)
+# Cloudflare A record pointing at that private VIP, so the name resolves
+# everywhere but is only reachable from inside the LAN - nothing is exposed
+# to the internet. TLS is a real Let's Encrypt cert via DNS-01.
+#
+# Clients:
+#   - Argo CD (platform/argocd/argocd-cm.yaml) via OIDC, clients "argocd" + "argocd-cli"
+#
+# Secrets are NOT in this file. Create them first with:
+#   platform/authelia/generate-secrets.sh
+# which creates Secrets authelia-secrets + authelia-users in this namespace and
+# patches the matching Argo CD client secret into argocd/argocd-secret.
+#
+# Apply:
+#   kubectl apply -f platform/authelia/authelia.yaml
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: authelia
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: authelia-config
+  namespace: authelia
+data:
+  # Rendered with the "template" config filter (X_AUTHELIA_CONFIG_FILTERS) so
+  # the OIDC key and client secret hash can be read from the mounted Secret.
+  configuration.yml: |
+    theme: auto
+
+    server:
+      address: tcp://0.0.0.0:9091/
+      # Only feeds the Docker HEALTHCHECK script by writing /app/.healthcheck.env,
+      # which fails on a read-only root fs. k8s probes hit /api/health directly.
+      disable_healthcheck: true
+
+    log:
+      level: info
+
+    totp:
+      issuer: example.com
+
+    webauthn:
+      disable: false
+      display_name: homelab
+
+    # Codes have to be read from the notifier file by hand (no SMTP), so give
+    # them more time than the 5m default.
+    identity_validation:
+      elevated_session:
+        code_lifespan: 10m
+        elevation_lifespan: 15m
+
+    authentication_backend:
+      # No SMTP configured, so self-service password reset is off. Change a
+      # password by re-running generate-secrets.sh or editing authelia-users.
+      password_reset:
+        disable: true
+      file:
+        path: /config/users/users_database.yml
+        watch: true
+
+    access_control:
+      default_policy: deny
+      rules:
+        - domain: '*.example.com'
+          policy: two_factor
+
+    session:
+      cookies:
+        - domain: example.com
+          authelia_url: https://auth.example.com
+          default_redirection_url: https://argocd.example.com
+
+    regulation:
+      max_retries: 5
+      find_time: 2m
+      ban_time: 10m
+
+    storage:
+      local:
+        path: /data/db.sqlite3
+
+    # No SMTP: one-time codes (e.g. for registering TOTP / WebAuthn) are
+    # written here. Read them with:
+    #   kubectl exec -n authelia deploy/authelia -- cat /data/notification.txt
+    notifier:
+      filesystem:
+        filename: /data/notification.txt
+
+    identity_providers:
+      oidc:
+        jwks:
+          - key_id: main
+            algorithm: RS256
+            use: sig
+            key: {{ secret "/secrets/oidc-jwks-key.pem" | mindent 10 "|" | msquote }}
+        cors:
+          allowed_origins_from_client_redirect_uris: true
+        # Since 4.39 Authelia only puts minimal claims in the ID token; Argo CD
+        # reads groups/email from the ID token, so include them explicitly.
+        claims_policies:
+          argocd:
+            id_token: [groups, email, email_verified, preferred_username, name]
+        clients:
+          - client_id: argocd
+            client_name: Argo CD
+            client_secret: '{{ secret "/secrets/argocd-client-secret-digest" }}'
+            public: false
+            authorization_policy: two_factor
+            claims_policy: argocd
+            redirect_uris:
+              - https://argocd.example.com/auth/callback
+            scopes: [openid, groups, email, profile, offline_access]
+            grant_types: [authorization_code, refresh_token]
+            response_types: [code]
+            userinfo_signed_response_alg: none
+            token_endpoint_auth_method: client_secret_basic
+          - client_id: argocd-cli
+            client_name: Argo CD (CLI)
+            public: true
+            authorization_policy: two_factor
+            require_pkce: true
+            pkce_challenge_method: S256
+            claims_policy: argocd
+            redirect_uris:
+              - http://localhost:8085/auth/callback
+            scopes: [openid, groups, email, profile, offline_access]
+            grant_types: [authorization_code, refresh_token]
+            response_types: [code]
+            userinfo_signed_response_alg: none
+            token_endpoint_auth_method: none
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: authelia-data
+  namespace: authelia
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: topolvm-provisioner
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: authelia
+  namespace: authelia
+  labels:
+    app.kubernetes.io/name: authelia
+spec:
+  replicas: 1
+  # SQLite on an RWO volume - never run two pods at once.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: authelia
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: authelia
+      annotations:
+        # Bump to force a restart after editing the ConfigMap.
+        authelia.example.com/config-rev: "2"
+    spec:
+      enableServiceLinks: false
+      securityContext:
+        runAsUser: 8000
+        runAsGroup: 8000
+        runAsNonRoot: true
+        fsGroup: 8000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: authelia
+          image: ghcr.io/authelia/authelia:4.39.28
+          command: [authelia]
+          args: [--config=/config/configuration.yml]
+          env:
+            - name: TZ
+              value: Europe/Madrid
+            - name: X_AUTHELIA_CONFIG_FILTERS
+              value: template
+            - name: AUTHELIA_IDENTITY_VALIDATION_RESET_PASSWORD_JWT_SECRET_FILE
+              value: /secrets/jwt-secret
+            - name: AUTHELIA_SESSION_SECRET_FILE
+              value: /secrets/session-secret
+            - name: AUTHELIA_STORAGE_ENCRYPTION_KEY_FILE
+              value: /secrets/storage-encryption-key
+            - name: AUTHELIA_IDENTITY_PROVIDERS_OIDC_HMAC_SECRET_FILE
+              value: /secrets/oidc-hmac-secret
+          ports:
+            - name: http
+              containerPort: 9091
+          startupProbe:
+            httpGet:
+              path: /api/health
+              port: http
+            periodSeconds: 5
+            failureThreshold: 24
+          livenessProbe:
+            httpGet:
+              path: /api/health
+              port: http
+            periodSeconds: 30
+          readinessProbe:
+            httpGet:
+              path: /api/health
+              port: http
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 25m
+              memory: 64Mi
+            limits:
+              memory: 512Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: config
+              mountPath: /config/configuration.yml
+              subPath: configuration.yml
+              readOnly: true
+            - name: users
+              mountPath: /config/users
+              readOnly: true
+            - name: secrets
+              mountPath: /secrets
+              readOnly: true
+            - name: data
+              mountPath: /data
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: config
+          configMap:
+            name: authelia-config
+        - name: users
+          secret:
+            secretName: authelia-users
+        - name: secrets
+          secret:
+            secretName: authelia-secrets
+        - name: data
+          persistentVolumeClaim:
+            claimName: authelia-data
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: authelia
+  namespace: authelia
+spec:
+  selector:
+    app.kubernetes.io/name: authelia
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: authelia-tls
+  namespace: authelia
+spec:
+  secretName: authelia-tls
+  dnsNames:
+    - auth.example.com
+  issuerRef:
+    name: letsencrypt-cloudflare
+    kind: ClusterIssuer
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: authelia-gateway
+  namespace: authelia
+spec:
+  gatewayClassName: cilium
+  infrastructure:
+    labels:
+      # Matches the Service selector in the CiliumBGPAdvertisement in
+      # platform/cilium/cilium.yaml so the VIP gets advertised over BGP (LAN only).
+      cilium.io/ingress: "true"
+  listeners:
+    - name: https
+      protocol: HTTPS
+      port: 443
+      hostname: auth.example.com
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - name: authelia-tls
+      allowedRoutes:
+        kinds:
+          - kind: HTTPRoute
+    - name: http
+      protocol: HTTP
+      port: 80
+      hostname: auth.example.com
+      allowedRoutes:
+        kinds:
+          - kind: HTTPRoute
+---
+# external-dns publishes a DNS-only record for auth.example.com -> the
+# Gateway's private LAN VIP (same as registry.example.com). Not reachable
+# from the internet.
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: authelia
+  namespace: authelia
+  annotations:
+    external-dns.alpha.kubernetes.io/cloudflare: "true"
+spec:
+  parentRefs:
+    - name: authelia-gateway
+      sectionName: https
+  hostnames:
+    - auth.example.com
+  rules:
+    - backendRefs:
+        - name: authelia
+          port: 80
+---
+# Session cookies are Secure-only, so plain HTTP just redirects to HTTPS.
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: authelia-https-redirect
+  namespace: authelia
+spec:
+  parentRefs:
+    - name: authelia-gateway
+      sectionName: http
+  hostnames:
+    - auth.example.com
+  rules:
+    - filters:
+        - type: RequestRedirect
+          requestRedirect:
+            scheme: https
+            statusCode: 301

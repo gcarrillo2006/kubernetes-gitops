@@ -1,0 +1,42 @@
+# Wave 4: per-client Argo CD objects, from tenants/<client>/argocd/ into the
+# argocd namespace (project tenant-admin): the client's AppProject
+# tenant-<client> and cluster.sealedsecret.yaml, which registers the client's
+# cluster in Argo CD as "tenant-<client>" (scripts/seal-tenant-cluster.sh).
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: tenant-argocd
+  namespace: argocd
+  annotations:
+    argocd.argoproj.io/sync-wave: "4"
+spec:
+  goTemplate: true
+  goTemplateOptions: ["missingkey=error"]
+  syncPolicy:
+    preserveResourcesOnDeletion: true
+  generators:
+    - git:
+        repoURL: https://git.example.com/infrastructure/kubernetes.git
+        revision: main
+        directories:
+          - path: tenants/*/argocd
+          - path: tenants/_*/argocd
+            exclude: true
+  template:
+    metadata:
+      name: 'tenant-{{ index .path.segments 1 }}-argocd'
+      labels:
+        platform.example.com/tenant: '{{ index .path.segments 1 }}'
+    spec:
+      project: tenant-admin
+      source:
+        repoURL: https://git.example.com/infrastructure/kubernetes.git
+        targetRevision: main
+        path: '{{ .path.path }}'
+      destination:
+        server: https://kubernetes.default.svc
+        namespace: argocd
+      syncPolicy:
+        automated:
+          prune: true
+          selfHeal: true

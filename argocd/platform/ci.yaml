@@ -1,0 +1,23 @@
+# Wave 1: Gitea Actions runner pinned to kube-agent-gpu-02 (the build machine).
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: ci
+  namespace: argocd
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
+spec:
+  project: platform
+  source:
+    repoURL: https://git.example.com/infrastructure/kubernetes.git
+    targetRevision: main
+    path: platform/ci
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: ci
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true

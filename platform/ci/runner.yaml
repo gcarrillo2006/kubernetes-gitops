@@ -1,0 +1,116 @@
+# Gitea Actions runner on kube-agent-gpu-02, the build machine (24 cores, 64 GB).
+#
+#   runner     act_runner, registers as "gpu02" with label gpu02:host
+#   buildkitd  rootless BuildKit; compiles the images and pushes them to
+#              registry.example.com (build cache in the registry, :buildcache)
+#
+# gpu-02 is a desktop that is not always on. While it is off this pod is
+# Pending and Gitea keeps `runs-on: gpu02` jobs queued until it is back.
+# Note: a cordoned node also blocks it (`kubectl uncordon kube-agent-gpu-02`).
+#
+# Secret gitea-runner (key token) holds the registration token; it is created by
+# hand (README.md) and only used on first start, then /data/.runner is kept.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: gitea-runner
+spec:
+  serviceName: gitea-runner
+  replicas: 1
+  selector:
+    matchLabels:
+      app: gitea-runner
+  template:
+    metadata:
+      labels:
+        app: gitea-runner
+    spec:
+      nodeSelector:
+        kubernetes.io/hostname: kube-agent-gpu-02
+      automountServiceAccountToken: false
+      securityContext:
+        fsGroup: 1000
+      initContainers:
+        # buildctl (BuildKit's client) for the workflow steps.
+        - name: tools
+          image: moby/buildkit:v0.35.2
+          command: ["cp", "/usr/bin/buildctl", "/tools/buildctl"]
+          volumeMounts:
+            - name: tools
+              mountPath: /tools
+      containers:
+        - name: runner
+          image: gitea/act_runner:0.6.1
+          env:
+            - name: GITEA_INSTANCE_URL
+              value: https://git.example.com
+            - name: GITEA_RUNNER_NAME
+              value: gpu02
+            - name: GITEA_RUNNER_LABELS
+              value: gpu02:host
+            - name: CONFIG_FILE
+              value: /config/config.yaml
+            - name: GITEA_RUNNER_REGISTRATION_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: gitea-runner
+                  key: token
+            - name: BUILDKIT_HOST
+              value: unix:///run/buildkit/buildkitd.sock
+            - name: PATH
+              value: /tools:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+          resources:
+            requests: { cpu: 100m, memory: 256Mi }
+            limits: { memory: 2Gi }
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: config
+              mountPath: /config
+            - name: tools
+              mountPath: /tools
+            - name: buildkit-socket
+              mountPath: /run/buildkit
+        - name: buildkitd
+          image: moby/buildkit:v0.35.2-rootless
+          args:
+            - --addr
+            - unix:///run/buildkit/buildkitd.sock
+            - --oci-worker-no-process-sandbox
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            seccompProfile:
+              type: Unconfined
+            appArmorProfile:
+              type: Unconfined
+          resources:
+            requests: { cpu: "2", memory: 4Gi }
+            limits: { memory: 28Gi }
+          volumeMounts:
+            - name: buildkit-socket
+              mountPath: /run/buildkit
+            - name: buildkit-state
+              mountPath: /home/user/.local/share/buildkit
+      volumes:
+        - name: config
+          configMap:
+            name: gitea-runner-config
+        - name: tools
+          emptyDir: {}
+        - name: buildkit-socket
+          emptyDir: {}
+        # Local layer cache; the durable cache is in the registry.
+        - name: buildkit-state
+          emptyDir:
+            sizeLimit: 80Gi
+  volumeClaimTemplates:
+    # Runner registration (/data/.runner) and job workspaces. topolvm on gpu-02.
+    - metadata:
+        name: data
+      spec:
+        accessModes: [ReadWriteOnce]
+        storageClassName: topolvm-provisioner
+        resources:
+          requests:
+            storage: 20Gi

@@ -1,0 +1,33 @@
+# Wave 0: local LVM volumes (topolvm-provisioner StorageClass)
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: topolvm
+  namespace: argocd
+  annotations:
+    argocd.argoproj.io/sync-wave: "0"
+spec:
+  project: platform
+  sources:
+    - repoURL: https://topolvm.github.io/topolvm
+      chart: topolvm
+      targetRevision: 17.3.0
+      helm:
+        releaseName: topolvm
+        valueFiles:
+          - $values/platform/topolvm/values.yaml
+    - repoURL: https://git.example.com/infrastructure/kubernetes.git
+      targetRevision: main
+      ref: values
+      path: platform/topolvm
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: topolvm-system
+  # selfHeal reverts changes made outside Git. No prune: removing a manifest
+  # from Git leaves the object running until it is deleted on purpose.
+  syncPolicy:
+    automated:
+      selfHeal: true
+      prune: false
+    syncOptions:
+      - ServerSideApply=true

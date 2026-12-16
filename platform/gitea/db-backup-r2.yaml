@@ -1,0 +1,48 @@
+# Backups of the gitea-db database to Cloudflare R2 through the Barman Cloud plugin
+# (platform/cnpg-barman-cloud): continuous WAL archiving plus a daily base
+# backup, kept 30 days, so the database can be restored to any point in time.
+# Restore: platform/velero/README.md ("Databases").
+apiVersion: barmancloud.cnpg.io/v1
+kind: ObjectStore
+metadata:
+  name: r2
+  namespace: gitea
+spec:
+  retentionPolicy: "30d"
+  configuration:
+    destinationPath: s3://disaster-recovery/cnpg/gitea
+    endpointURL: https://your-r2-account-id.us.r2.cloudflarestorage.com
+    s3Credentials:
+      accessKeyId:
+        name: r2-backups
+        key: ACCESS_KEY_ID
+      secretAccessKey:
+        name: r2-backups
+        key: ACCESS_SECRET_KEY
+    wal:
+      compression: gzip
+      maxParallel: 2
+    data:
+      compression: gzip
+  instanceSidecarConfiguration:
+    env:
+      # R2 rejects the checksums newer AWS SDKs send by default.
+      - name: AWS_REQUEST_CHECKSUM_CALCULATION
+        value: when_required
+      - name: AWS_RESPONSE_CHECKSUM_VALIDATION
+        value: when_required
+---
+apiVersion: postgresql.cnpg.io/v1
+kind: ScheduledBackup
+metadata:
+  name: gitea-db-daily
+  namespace: gitea
+spec:
+  schedule: "0 15 3 * * *"
+  immediate: true            # take the first base backup right away
+  backupOwnerReference: self
+  cluster:
+    name: gitea-db
+  method: plugin
+  pluginConfiguration:
+    name: barman-cloud.cloudnative-pg.io

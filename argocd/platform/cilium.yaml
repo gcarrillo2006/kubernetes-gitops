@@ -1,0 +1,45 @@
+# Wave 0: CNI, Gateway API controller, BGP and LB IP pools
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: cilium
+  namespace: argocd
+  annotations:
+    argocd.argoproj.io/sync-wave: "0"
+spec:
+  project: platform
+  sources:
+    - repoURL: https://helm.cilium.io/
+      chart: cilium
+      targetRevision: 1.20.3
+      helm:
+        releaseName: cilium
+        valueFiles:
+          - $values/platform/cilium/cilium-values.yaml
+    - repoURL: https://git.example.com/infrastructure/kubernetes.git
+      targetRevision: main
+      ref: values
+      path: platform/cilium
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: kube-system
+  # The chart generates a new CA and Hubble certificates on every render;
+  # applying them would replace the running ones. Keep what the cluster has.
+  ignoreDifferences:
+    - kind: Secret
+      namespace: kube-system
+      name: cilium-ca
+      jsonPointers: [/data]
+    - kind: Secret
+      namespace: kube-system
+      name: hubble-server-certs
+      jsonPointers: [/data]
+  # selfHeal reverts changes made outside Git. No prune: removing a manifest
+  # from Git leaves the object running until it is deleted on purpose.
+  syncPolicy:
+    automated:
+      selfHeal: true
+      prune: false
+    syncOptions:
+      - ServerSideApply=true
+      - RespectIgnoreDifferences=true

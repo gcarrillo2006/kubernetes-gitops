@@ -1,0 +1,56 @@
+# vcluster settings for the operator (--vcluster-config=<this file>).
+# Every field is optional: what is left out keeps the built-in default shown
+# here. A size listed under `sizes` replaces that size as a whole; inside
+# controlPlane / coreDNS / podDefaults only the keys given change.
+# Unknown fields stop the operator at start, so typos do not go unnoticed.
+chart:                       # installed by CAPVC; bump together with the provider
+  repo: https://charts.loft.sh
+  name: vcluster
+  version: 0.38.0
+storageClass: topolvm-provisioner   # datastore (embedded SQLite): local disk, not NFS
+datastoreSize: 5Gi
+controlPlane:                # the vcluster's own pod; added to every size's quota
+  requests: {cpu: 200m, memory: 512Mi, ephemeral-storage: 1Gi}
+  limits: {cpu: "1", memory: 1536Mi, ephemeral-storage: 10Gi}
+coreDNS:                     # also added to every size's quota
+  requests: {cpu: 20m, memory: 64Mi}
+  limits: {cpu: 200m, memory: 170Mi}
+podDefaults:                 # client containers that set no resources
+  requests: {cpu: 50m, memory: 64Mi, ephemeral-storage: 256Mi}
+  limits: {cpu: 200m, memory: 256Mi, ephemeral-storage: 2Gi}
+sizes:                       # what the client's own workloads get (ResourceQuota keys)
+  small:
+    requests.cpu: "2"
+    requests.memory: 4Gi
+    limits.cpu: "4"
+    limits.memory: 8Gi
+    requests.storage: 20Gi
+    count/pods: "30"
+    count/persistentvolumeclaims: "10"
+    services.loadbalancers: "0"
+    services.nodeports: "0"
+  medium:
+    requests.cpu: "4"
+    requests.memory: 8Gi
+    limits.cpu: "8"
+    limits.memory: 16Gi
+    requests.storage: 50Gi
+    count/pods: "60"
+    count/persistentvolumeclaims: "20"
+    services.loadbalancers: "1"
+    services.nodeports: "0"
+  large:
+    requests.cpu: "8"
+    requests.memory: 16Gi
+    limits.cpu: "16"
+    limits.memory: 32Gi
+    requests.storage: 100Gi
+    count/pods: "120"
+    count/persistentvolumeclaims: "40"
+    services.loadbalancers: "1"
+    services.nodeports: "0"
+# extraValues: merged last into the vcluster chart values; can override anything.
+# extraValues:
+#   sync:
+#     toHost:
+#       services: {enabled: true}

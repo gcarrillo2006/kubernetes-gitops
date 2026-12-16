@@ -1,0 +1,25 @@
+# Talos bootstrap (CABPT) and control-plane (CACPPT) providers, for the
+# proxmox-talos ClusterClass.
+#
+# Release candidates on purpose: the stable lines (CABPT v0.6.x, CACPPT v0.5.x)
+# implement the deprecated v1beta1 contract and CACPPT v0.5.x has no
+# TalosControlPlaneTemplate, so it cannot be used with a ClusterClass. These are
+# the first releases built for the v1beta2 contract (CAPI v1.14). Move to the
+# final releases as soon as they are out (Renovate opens the PRs).
+apiVersion: operator.cluster.x-k8s.io/v1alpha2
+kind: BootstrapProvider
+metadata:
+  name: talos
+  namespace: cabpt-system
+spec:
+  # renovate: datasource=github-releases depName=siderolabs/cluster-api-bootstrap-provider-talos
+  version: v0.7.0-rc.0
+---
+apiVersion: operator.cluster.x-k8s.io/v1alpha2
+kind: ControlPlaneProvider
+metadata:
+  name: talos
+  namespace: cacppt-system
+spec:
+  # renovate: datasource=github-releases depName=siderolabs/cluster-api-control-plane-provider-talos
+  version: v0.6.0-rc.0

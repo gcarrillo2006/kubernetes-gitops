@@ -1,0 +1,11 @@
+# Shared ClusterClasses for every self-managed provider. Tenant Clusters in
+# tenant-<client> namespaces reference them across namespaces
+# (topology.classRef.namespace: capi-classes, set by cluster-provisioner).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - namespace.yaml
+  # Add each provider's folder once its ClusterClass exists:
+  - proxmox     # proxmox-talos, proxmox-kubeadm (CAPMOX)
+  # - gcp       # gcp-kubeadm (CAPG on GCE)
+  # - metal3    # metal3-kubeadm (CAPM3)

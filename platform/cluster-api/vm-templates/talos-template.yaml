@@ -1,0 +1,202 @@
+# Creates the Proxmox template for the proxmox-talos ClusterClass from a
+# ready-made Talos image (no build): Image Factory "nocloud" qcow2 with the
+# QEMU guest agent -> uploaded to Proxmox -> imported as the disk of a new VM in
+# the "templates" pool -> converted to a template tagged
+# "capi;talos;talos-<version>". Run once per Talos release (README.md):
+#
+#   Argo CD UI: app vm-templates -> CronJob talos-template -> Create Job
+#   CLI: argocd app actions run vm-templates create-job --kind CronJob --resource-name talos-template
+#
+# Uses the image-builder@pve token. Needs the "import" content type on the
+# upload storage (pvesm set local --content vztmpl,backup,iso,import).
+#
+# Suspended CronJob with an impossible schedule (31 February): it never runs
+# on its own and exists only as the template for manual runs.
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  namespace: image-builder
+  name: talos-template
+spec:
+  schedule: 0 0 31 2 *
+  suspend: true
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      activeDeadlineSeconds: 1800
+      ttlSecondsAfterFinished: 604800
+      template:
+        metadata:
+          labels:
+            app: talos-template
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65534
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+          - name: template
+            image: python:3.15-slim-trixie
+            command:
+            - python3
+            - "-I"
+            - "-c"
+            args:
+            - |
+              import http.client, json, os, shutil, ssl, sys, time, urllib.error, urllib.parse, urllib.request
+              E = os.environ
+              url, node = E["PROXMOX_URL"].rstrip("/"), E["PROXMOX_NODE"]
+              ver, schematic = E["TALOS_VERSION"], E["TALOS_SCHEMATIC"]
+              auth = f"PVEAPIToken={E['PROXMOX_USERNAME']}={E['PROXMOX_TOKEN']}"
+              ctx = ssl.create_default_context()
+
+              def call(method, path, data=None):
+                  body = urllib.parse.urlencode(data).encode() if data else None
+                  req = urllib.request.Request(url + path, data=body, method=method, headers={"Authorization": auth})
+                  try:
+                      with urllib.request.urlopen(req, context=ctx) as r:
+                          return json.load(r)["data"]
+                  except urllib.error.HTTPError as e:
+                      sys.exit(f"{method} {path}: {e.code} {e.read().decode()[:300]}")
+
+              def wait(upid, what):
+                  path = f"/nodes/{node}/tasks/{urllib.parse.quote(upid, safe='')}/status"
+                  while True:
+                      s = call("GET", path)
+                      if s["status"] == "stopped":
+                          if s.get("exitstatus") != "OK":
+                              sys.exit(f"{what} failed: {s.get('exitstatus')}")
+                          print(f"{what}: OK", flush=True)
+                          return
+                      time.sleep(3)
+
+              tag = f"talos-{ver}"
+              name = f"talos-{ver}".replace(".", "-")
+              vms = call("GET", "/cluster/resources?type=vm")
+              have = [v for v in vms if v.get("template") and {"capi", tag} <= set((v.get("tags") or "").split(";"))]
+              if have:
+                  print(f"template {have[0]['vmid']} already carries capi+{tag}; nothing to do")
+                  sys.exit(0)
+
+              # 1. Download the image from Image Factory.
+              img = f"https://factory.talos.dev/image/{schematic}/{ver}/nocloud-amd64.qcow2"
+              fname = f"talos-{ver}-{schematic[:12]}-nocloud-amd64.qcow2"
+              path = f"/work/{fname}"
+              dl = urllib.request.Request(img, headers={"User-Agent": "talos-template-job/1"})  # factory rejects Python's default UA
+              with urllib.request.urlopen(dl, context=ctx, timeout=300) as r, open(path, "wb") as f:
+                  shutil.copyfileobj(r, f, 1 << 20)
+              print(f"downloaded {img} ({os.path.getsize(path) // 2**20} MiB)", flush=True)
+
+              # 2. Upload it to the storage's "import" content, streaming the file
+              #    as multipart/form-data (no copy in memory). Skipped when an
+              #    earlier run already uploaded it.
+              volid = f"{E['UPLOAD_STORAGE']}:import/{fname}"
+              present = [c["volid"] for c in call("GET", f"/nodes/{node}/storage/{E['UPLOAD_STORAGE']}/content?content=import")]
+              b = "talostemplate" + os.urandom(8).hex()
+              head = (f"--{b}\r\nContent-Disposition: form-data; name=\"content\"\r\n\r\nimport\r\n"
+                      f"--{b}\r\nContent-Disposition: form-data; name=\"filename\"; filename=\"{fname}\"\r\n"
+                      "Content-Type: application/octet-stream\r\n\r\n").encode()
+              tail = f"\r\n--{b}--\r\n".encode()
+              u = urllib.parse.urlsplit(f"{url}/nodes/{node}/storage/{E['UPLOAD_STORAGE']}/upload")
+              conn = None if volid in present else http.client.HTTPSConnection(u.hostname, u.port or 443, context=ctx, timeout=600)
+              if conn is None:
+                  print(f"{volid} already uploaded", flush=True)
+              else:
+                  conn.putrequest("POST", u.path)
+                  conn.putheader("Authorization", auth)
+                  conn.putheader("Content-Type", f"multipart/form-data; boundary={b}")
+                  conn.putheader("Content-Length", str(len(head) + os.path.getsize(path) + len(tail)))
+                  conn.endheaders()
+                  conn.send(head)
+                  with open(path, "rb") as f:
+                      while chunk := f.read(1 << 20):
+                          conn.send(chunk)
+                  conn.send(tail)
+                  resp = conn.getresponse(); body = resp.read().decode()
+                  if resp.status != 200:
+                      sys.exit(f"upload: {resp.status} {body[:300]}")
+                  wait(json.loads(body)["data"], f"upload {fname}")
+
+              # 3. Create the VM in the templates pool with the image as its disk.
+              vmid = call("GET", "/cluster/nextid")
+              wait(call("POST", f"/nodes/{node}/qemu", {
+                  "vmid": vmid, "name": name, "pool": E["PROXMOX_POOL"],
+                  "ostype": "l26", "machine": "q35", "bios": "seabios",
+                  "cpu": "x86-64-v2-AES", "cores": 2, "memory": 2048,
+                  "scsihw": "virtio-scsi-single",
+                  "scsi0": f"{E['DISK_STORAGE']}:0,import-from={volid},discard=on,iothread=1",
+                  # Tagged with the tenant VLAN: Proxmox checks SDN.Use on the
+                  # template's own NIC when cloning, and capmox may only use VLAN 60.
+                  "net0": f"virtio,bridge={E['PROXMOX_BRIDGE']},tag={E['PROXMOX_VLAN']}",
+                  "agent": "enabled=1", "serial0": "socket", "boot": "order=scsi0",
+                  "description": f"Talos {ver}, Image Factory schematic {schematic} (nocloud + qemu-guest-agent)",
+              }), f"create VM {vmid} {name}")
+
+              # 4. Tag it (only once it exists: Proxmox checks tag rights on the VM
+              #    path, which the pool rights cover after creation), then convert.
+              call("PUT", f"/nodes/{node}/qemu/{vmid}/config", {"tags": f"capi;talos;{tag}"})
+              wait(call("POST", f"/nodes/{node}/qemu/{vmid}/template"), f"template {vmid}")
+
+              # 5. The uploaded image is no longer needed (the template has its own copy).
+              #    image-builder@pve may not delete storage content (no
+              #    Datastore.Allocate), so this usually only logs a note; the file
+              #    (~225 MiB) stays in local:import and is reused by the next run.
+              try:
+                  call("DELETE", f"/nodes/{node}/storage/{E['UPLOAD_STORAGE']}/content/{urllib.parse.quote(volid, safe='')}")
+              except SystemExit as e:
+                  print(f"note: could not delete {volid}: {e}")
+              print(f"template {vmid} {name}: tagged capi;talos;{tag}, in pool {E['PROXMOX_POOL']}")
+            env:
+            - name: TALOS_VERSION
+              value: v1.14.8
+            - name: TALOS_SCHEMATIC
+              value: ce4c980550dd2ab1b17bbf2b08801c7eb59418eafe8f279833297925d67c7515
+            - name: PROXMOX_URL
+              value: https://pve.example.com:8006/api2/json
+            - name: PROXMOX_NODE
+              value: pve
+            - name: PROXMOX_BRIDGE
+              value: vmbr0
+            - name: PROXMOX_VLAN
+              value: '60'
+            - name: PROXMOX_POOL
+              value: templates
+            - name: UPLOAD_STORAGE
+              value: local
+            - name: DISK_STORAGE
+              value: local-lvm
+            - name: PROXMOX_USERNAME
+              valueFrom:
+                secretKeyRef:
+                  name: image-builder-proxmox
+                  key: username
+            - name: PROXMOX_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: image-builder-proxmox
+                  key: token
+            securityContext:
+              allowPrivilegeEscalation: false
+              capabilities:
+                drop:
+                - ALL
+            volumeMounts:
+            - name: work
+              mountPath: "/work"
+            resources:
+              requests:
+                cpu: 50m
+                memory: 128Mi
+              limits:
+                memory: 512Mi
+          volumes:
+          - name: work
+            emptyDir:
+              sizeLimit: 2Gi

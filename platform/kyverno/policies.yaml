@@ -1,0 +1,347 @@
+# House-rule Kyverno ValidatingPolicies - the rules that are NOT part of the
+# Pod Security Standards and have no upstream equivalent.
+#
+#   kubectl apply -f platform/kyverno/policies.yaml
+#   kubectl get vpol
+#   kubectl get policyreport -A
+#
+# Everything related to pod security itself now comes from the upstream
+# kyverno-policies chart - see platform/kyverno/kyverno-policies-values.yaml. Do not
+# re-add a privileged / hostPath / capabilities / seccomp / runAsNonRoot /
+# allowPrivilegeEscalation rule here; the chart covers all of those, across all
+# three container lists, pinned to a specific Pod Security Admission version.
+#
+# Only four rules are left, because PSS has nothing to say about them:
+#   require-read-only-root-filesystem   readOnlyRootFilesystem is not a PSS
+#                                       control at any profile
+#   require-resource-limits             scheduling hygiene, not security
+#   disallow-latest-tag                 supply chain / reproducibility
+#   restrict-image-registries           supply chain
+#
+# CONTAINER COVERAGE
+# The predecessors of these rules only ever looked at spec.containers, so an
+# initContainer could pull from any registry it liked and nothing reported it.
+# That is fixed: the variables below follow the same idiom the upstream PSS
+# policies use, including the CEL optional-field syntax (`?field.orValue([])`)
+# that makes an absent list behave as an empty one.
+#
+# ephemeralContainers are handled per rule rather than uniformly, because they
+# are how `kubectl debug` works:
+#   - supply-chain rules (registry, tag) DO cover them. A debug container
+#     pulling an arbitrary image is precisely what you want to hear about.
+#   - workload-shape rules (resource limits, read-only rootfs) do NOT. kubectl
+#     debug sets no limits and a debug container needs a writable filesystem;
+#     flagging every debug session would train people to ignore the reports.
+#
+# AUDIT, NOT ENFORCE
+# validationActions: [Audit] records to PolicyReports and blocks nothing. To
+# promote one once its report is clean:
+#   kubectl patch vpol <name> --type=json \
+#     -p '[{"op":"replace","path":"/spec/validationActions","value":["Deny"]}]'
+# and re-read the note about admissionController.replicas in kyverno-values.yaml
+# before you do.
+#
+# AUTOGEN
+# Unlike the upstream PSS policies - which match Pods only, exactly as real Pod
+# Security Admission does - these keep autogen enabled, so a bad image tag is
+# reported against the Deployment at admission time rather than waiting for a
+# Pod to be created from it.
+---
+apiVersion: policies.kyverno.io/v1
+kind: ValidatingPolicy
+metadata:
+  name: require-read-only-root-filesystem
+  annotations:
+    policies.kyverno.io/title: Require a read-only root filesystem
+    policies.kyverno.io/category: Best Practices
+    policies.kyverno.io/severity: medium
+    policies.kyverno.io/description: >-
+      Containers should not be able to write to their own image. Mount an
+      emptyDir over the paths that genuinely need to be writable -
+      platform/registry/registry.yaml does exactly this for /tmp. Not a Pod
+      Security Standards control; PSS never requires this at any profile.
+spec:
+  # Audit-only policies must never block admission, so a Kyverno outage
+  # fails open. Revisit this together with admissionController.replicas
+  # if any policy is ever promoted to Deny.
+  failurePolicy: Ignore
+  validationActions:
+    - Audit
+  evaluation:
+    admission:
+      enabled: true
+    background:
+      enabled: true
+  autogen:
+    podControllers:
+      controllers:
+        - deployments
+        - daemonsets
+        - statefulsets
+        - replicasets
+        - jobs
+        - cronjobs
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods"]
+    namespaceSelector:
+      matchExpressions:
+        # Control plane and the infra whose charts own their own pod specs.
+        # kubernetes.io/metadata.name is set by the API server on every
+        # namespace and cannot be changed, so it needs no labelling work.
+        # Kept in sync with vpolExclude in kyverno-policies-values.yaml.
+        - key: kubernetes.io/metadata.name
+          operator: NotIn
+          values:
+            - kube-system
+            - kube-public
+            - kube-node-lease
+            - cilium-secrets
+            - gpu-operator
+            - node-feature-discovery
+            - monitoring
+            - cert-manager
+            - gateway-system
+            - nvidia-device-plugin
+            - topolvm-system
+            - argocd
+            # torch compiles kernels onto the rootfs at startup.
+            - llm-serving
+  variables:
+    # Deliberately excludes ephemeralContainers - see the header.
+    - name: containers
+      expression: >-
+        object.spec.containers
+        + object.spec.?initContainers.orValue([])
+  validations:
+    - expression: >-
+        variables.containers.all(c,
+          c.?securityContext.?readOnlyRootFilesystem.orValue(false) == true)
+      message: >-
+        securityContext.readOnlyRootFilesystem must be set to true on every
+        container and initContainer.
+---
+apiVersion: policies.kyverno.io/v1
+kind: ValidatingPolicy
+metadata:
+  name: require-resource-limits
+  annotations:
+    policies.kyverno.io/title: Require CPU requests and memory limits
+    policies.kyverno.io/category: Best Practices
+    policies.kyverno.io/severity: medium
+    policies.kyverno.io/description: >-
+      A container with no memory limit can take the node down with it. CPU
+      limits are deliberately NOT required - throttling a latency-sensitive
+      workload is usually worse than letting it burst.
+spec:
+  failurePolicy: Ignore
+  validationActions:
+    - Audit
+  evaluation:
+    admission:
+      enabled: true
+    background:
+      enabled: true
+  autogen:
+    podControllers:
+      controllers:
+        - deployments
+        - daemonsets
+        - statefulsets
+        - replicasets
+        - jobs
+        - cronjobs
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods"]
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: NotIn
+          values:
+            - kube-system
+            - kube-public
+            - kube-node-lease
+            - cilium-secrets
+            - gpu-operator
+            - node-feature-discovery
+            - monitoring
+            - cert-manager
+            - gateway-system
+            - nvidia-device-plugin
+            - topolvm-system
+            - argocd
+  variables:
+    # Deliberately excludes ephemeralContainers - see the header.
+    - name: containers
+      expression: >-
+        object.spec.containers
+        + object.spec.?initContainers.orValue([])
+  validations:
+    - expression: >-
+        variables.containers.all(c,
+          'cpu' in c.?resources.?requests.orValue({}) &&
+          'memory' in c.?resources.?limits.orValue({}))
+      message: >-
+        Every container and initContainer needs resources.requests.cpu and
+        resources.limits.memory.
+---
+apiVersion: policies.kyverno.io/v1
+kind: ValidatingPolicy
+metadata:
+  name: disallow-latest-tag
+  annotations:
+    policies.kyverno.io/title: Disallow the latest tag
+    policies.kyverno.io/category: Best Practices
+    policies.kyverno.io/severity: medium
+    policies.kyverno.io/description: >-
+      ":latest" makes a rollout non-reproducible and silently re-pulls a
+      different image on every reschedule. Currently flags the two
+      vllm-architect deployments.
+spec:
+  failurePolicy: Ignore
+  validationActions:
+    - Audit
+  evaluation:
+    admission:
+      enabled: true
+    background:
+      enabled: true
+  autogen:
+    podControllers:
+      controllers:
+        - deployments
+        - daemonsets
+        - statefulsets
+        - replicasets
+        - jobs
+        - cronjobs
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods"]
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: NotIn
+          values:
+            - kube-system
+            - kube-public
+            - kube-node-lease
+            - cilium-secrets
+            - gpu-operator
+            - node-feature-discovery
+            - monitoring
+            - cert-manager
+            - gateway-system
+            - nvidia-device-plugin
+            - topolvm-system
+            - argocd
+  variables:
+    # Supply-chain rule, so ephemeralContainers ARE covered - see the header.
+    - name: allContainers
+      expression: >-
+        object.spec.containers
+        + object.spec.?initContainers.orValue([])
+        + object.spec.?ephemeralContainers.orValue([])
+  validations:
+    # A digest reference ("image@sha256:...") is pinned harder than any tag,
+    # so it satisfies this without needing a tag at all.
+    - expression: >-
+        variables.allContainers.all(c,
+          c.image.contains('@') || c.image.contains(':'))
+      message: >-
+        An explicit image tag is required (a digest is better still).
+    - expression: >-
+        variables.allContainers.all(c, !c.image.endsWith(':latest'))
+      message: >-
+        Using the ":latest" tag is disallowed - pin a version.
+---
+apiVersion: policies.kyverno.io/v1
+kind: ValidatingPolicy
+metadata:
+  name: restrict-image-registries
+  annotations:
+    policies.kyverno.io/title: Restrict image registries
+    policies.kyverno.io/category: Best Practices
+    policies.kyverno.io/severity: high
+    policies.kyverno.io/description: >-
+      Images may only come from registries this cluster actually uses.
+spec:
+  failurePolicy: Ignore
+  validationActions:
+    - Audit
+  evaluation:
+    admission:
+      enabled: true
+    background:
+      enabled: true
+  autogen:
+    podControllers:
+      controllers:
+        - deployments
+        - daemonsets
+        - statefulsets
+        - replicasets
+        - jobs
+        - cronjobs
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods"]
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: NotIn
+          values:
+            - kube-system
+            - kube-public
+            - kube-node-lease
+            - cilium-secrets
+            - gpu-operator
+            - node-feature-discovery
+            - monitoring
+            - cert-manager
+            - gateway-system
+            - nvidia-device-plugin
+            - topolvm-system
+            - argocd
+  variables:
+    # Supply-chain rule, so ephemeralContainers ARE covered: a debug container
+    # pulling an arbitrary image is exactly what this should catch.
+    - name: allContainers
+      expression: >-
+        object.spec.containers
+        + object.spec.?initContainers.orValue([])
+        + object.spec.?ephemeralContainers.orValue([])
+    # Prefix matching, same as the trailing "*" wildcards this replaced.
+    #
+    # Docker Hub short references ("registry:3", "traefik/whoami:v1.6.0")
+    # carry no registry host, so they cannot match a "docker.io/" prefix and
+    # are enumerated explicitly. Adding a new Docker Hub image means adding it
+    # here - that is the point of an allowlist.
+    - name: allowedPrefixes
+      expression: >-
+        ['registry.k8s.io/', 'quay.io/', 'ghcr.io/', 'nvcr.io/',
+         'reg.kyverno.io/', 'registry.example.com/', 'docker.io/',
+         'registry:', 'traefik/whoami:', 'favonia/cloudflare-ddns:',
+         'shadowsocks/shadowsocks-libev:', 'lmsysorg/sglang:',
+         'vllm/vllm-openai:', 'oliver006/redis_exporter:']
+  validations:
+    - expression: >-
+        variables.allContainers.all(c,
+          variables.allowedPrefixes.exists(p, c.image.startsWith(p)))
+      message: >-
+        Image is not from an allowed registry. Allowed: registry.k8s.io,
+        quay.io, ghcr.io, nvcr.io, reg.kyverno.io, registry.example.com,
+        docker.io, plus the Docker Hub short names listed in the policy.

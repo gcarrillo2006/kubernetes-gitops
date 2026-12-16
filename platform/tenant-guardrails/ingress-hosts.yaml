@@ -1,0 +1,74 @@
+# Client hostnames: an Ingress in a client's namespace (tenant-<client>) may
+# only serve the client's domains and names under them. The domains come from
+# the ConfigMap in tenant-domains.yaml (the single place to change them):
+# data[<client>] if set, otherwise <client>.<baseDomain>.
+#
+# Why: a vcluster copies its Ingresses into tenant-<client> on the host, where
+# the shared Cilium ingress serves them. Without this rule a client could
+# publish git.example.com or another client's name and take its traffic.
+#
+# Enforced by the API server itself (ValidatingAdmissionPolicy), not Kyverno,
+# so it keeps working if Kyverno is down. If the ConfigMap is missing, every
+# client Ingress is refused (parameterNotFoundAction: Deny), never allowed.
+#
+# A denied Ingress stays inside the client's vcluster; the vcluster records a
+# sync error event there, carrying the message below.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: tenant-ingress-hosts
+spec:
+  failurePolicy: Fail
+  paramKind:
+    apiVersion: v1
+    kind: ConfigMap
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["networking.k8s.io"]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["ingresses"]
+  matchConditions:
+    - name: client-namespace
+      expression: request.namespace.startsWith('tenant-')
+  variables:
+    - name: client
+      expression: request.namespace.substring(7)
+    - name: domains
+      expression: >-
+        (variables.client in params.data
+          ? params.data[variables.client]
+          : variables.client + '.' + params.data['baseDomain']
+        ).split(',').map(d, d.trim()).filter(d, d != '')
+    - name: hosts
+      expression: >-
+        object.spec.?rules.orValue([]).map(r, r.?host.orValue('')) +
+        object.spec.?tls.orValue([]).map(t, t.?hosts.orValue([])).flatten()
+    - name: badHosts
+      expression: >-
+        variables.hosts.filter(h, !variables.domains.exists(d, h == d || h.endsWith('.' + d)))
+  validations:
+    - expression: '!has(object.spec.defaultBackend)'
+      message: A client Ingress cannot have a defaultBackend (it would catch every hostname).
+      reason: Forbidden
+    - expression: >-
+        object.spec.?rules.orValue([]).all(r, r.?host.orValue('') != '')
+      message: Every Ingress rule needs a host (a rule without one catches every hostname).
+      reason: Forbidden
+    - expression: size(variables.badHosts) == 0
+      messageExpression: >-
+        'Hosts for client ' + variables.client + ' must be one of ' +
+        variables.domains.join(', ') + ' or a name under them; got ' + variables.badHosts.join(', ')
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: tenant-ingress-hosts
+spec:
+  policyName: tenant-ingress-hosts
+  validationActions: [Deny]
+  paramRef:
+    name: tenant-domains
+    namespace: tenant-guardrails
+    parameterNotFoundAction: Deny

@@ -1,0 +1,162 @@
+# Three AppProjects keep the blast radius of each area small:
+#   platform  cluster-wide components on the management cluster (CAPI, CI, operator)
+#   apps      business applications (infrastructure-portal, ...): namespaced objects only
+#   tenants   client clusters: only TenantClusters and their identities, in tenant-* namespaces
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: platform
+  namespace: argocd
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
+spec:
+  description: Management-cluster platform (everything the cluster itself runs)
+  sourceRepos:
+    - https://git.example.com/infrastructure/kubernetes.git
+    - https://kubernetes-sigs.github.io/cluster-api-operator
+    - https://bitnami.github.io/sealed-secrets
+    - https://helm.cilium.io/
+    - https://charts.jetstack.io
+    - https://topolvm.github.io/topolvm
+    - https://raw.githubusercontent.com/kubernetes-csi/csi-driver-nfs/master/charts
+    - https://charts.rook.io/release
+    - https://kyverno.github.io/kyverno/
+    - https://cloudnative-pg.github.io/charts
+    - https://kubernetes-sigs.github.io/metrics-server/
+    - https://vmware-tanzu.github.io/helm-charts
+    - https://kubernetes-sigs.github.io/node-feature-discovery/charts
+    - https://helm.ngc.nvidia.com/nvidia
+    - https://prometheus-community.github.io/helm-charts
+    - https://grafana.github.io/helm-charts
+    - https://dl.gitea.com/charts/
+  destinations:
+    - server: https://kubernetes.default.svc
+      namespace: "*"
+  clusterResourceWhitelist:
+    - group: "*"
+      kind: "*"
+---
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: apps
+  namespace: argocd
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
+spec:
+  description: Business applications, on any cluster registered in Argo CD
+  sourceRepos:
+    - https://git.example.com/infrastructure/kubernetes.git
+  destinations:
+    - name: "*"
+      namespace: "*"
+  # Apps may create their own Namespace, nothing else cluster-wide.
+  clusterResourceWhitelist:
+    - group: ""
+      kind: Namespace
+  namespaceResourceBlacklist:
+    - group: argoproj.io
+      kind: "*"
+---
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: tenants
+  namespace: argocd
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
+spec:
+  description: Client clusters (one tenant-<client> namespace each)
+  sourceRepos:
+    - https://git.example.com/infrastructure/kubernetes.git
+  destinations:
+    - server: https://kubernetes.default.svc
+      namespace: tenant-*
+  clusterResourceWhitelist:
+    - group: ""
+      kind: Namespace
+  namespaceResourceWhitelist:
+    - group: platform.example.com
+      kind: TenantCluster
+    # AKS credentials per client (the Secret it points to is created out of band)
+    - group: infrastructure.cluster.x-k8s.io
+      kind: AzureClusterIdentity
+    # Per-client node IP pools for Proxmox clusters
+    - group: ipam.cluster.x-k8s.io
+      kind: InClusterIPPool
+    - group: ""
+      kind: ConfigMap
+---
+# Per-client Argo CD objects from tenants/<client>/argocd/: the client's
+# AppProject and the sealed Secret that registers its cluster in Argo CD.
+# Platform-owned (only we write to this repo): nothing else may be applied
+# into the argocd namespace this way.
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: tenant-admin
+  namespace: argocd
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
+spec:
+  description: Per-client AppProjects and cluster registrations
+  sourceRepos:
+    - https://git.example.com/infrastructure/kubernetes.git
+  destinations:
+    - server: https://kubernetes.default.svc
+      namespace: argocd
+  clusterResourceWhitelist: []
+  namespaceResourceWhitelist:
+    - group: argoproj.io
+      kind: AppProject
+    - group: bitnami.com
+      kind: SealedSecret
+---
+# Clusters bought in the portal. Source: the tenants repo, written only by
+# portal-bot. Allowed: TenantCluster objects in tenant-* namespaces, nothing
+# else, so a bad commit there can't create RBAC, workloads or Secrets.
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: portal-tenants
+  namespace: argocd
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
+spec:
+  description: Client clusters ordered in the infrastructure portal
+  sourceRepos:
+    - https://git.example.com/infrastructure/tenants.git
+  destinations:
+    - server: https://kubernetes.default.svc
+      namespace: tenant-*
+  clusterResourceWhitelist:
+    - group: ""
+      kind: Namespace
+  namespaceResourceWhitelist:
+    - group: platform.example.com
+      kind: TenantCluster
+---
+# The portal's read access in each portal client namespace. Source: this
+# repo only (platform/infrastructure-portal/tenant-access).
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: portal-tenant-access
+  namespace: argocd
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
+spec:
+  description: Portal read access to its clients' public kubeconfigs
+  sourceRepos:
+    - https://git.example.com/infrastructure/kubernetes.git
+  destinations:
+    - server: https://kubernetes.default.svc
+      namespace: tenant-*
+  clusterResourceWhitelist:
+    - group: ""
+      kind: Namespace
+  namespaceResourceWhitelist:
+    - group: rbac.authorization.k8s.io
+      kind: Role
+    - group: rbac.authorization.k8s.io
+      kind: RoleBinding

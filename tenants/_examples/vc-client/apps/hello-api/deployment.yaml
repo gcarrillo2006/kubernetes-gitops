@@ -1,0 +1,31 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: hello-api
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app: hello-api }
+  template:
+    metadata:
+      labels: { app: hello-api }
+    spec:
+      containers:
+        - name: api
+          image: hashicorp/http-echo:1.0
+          args: ["-text=hello from vc-client"]
+          ports:
+            - containerPort: 5678
+          resources:
+            requests: { cpu: 20m, memory: 32Mi }
+            limits:   { cpu: 100m, memory: 64Mi }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: hello-api
+spec:
+  selector: { app: hello-api }
+  ports:
+    - port: 80
+      targetPort: 5678

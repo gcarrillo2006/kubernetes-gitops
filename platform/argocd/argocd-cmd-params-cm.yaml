@@ -1,0 +1,16 @@
+# Patch on the upstream argocd-cmd-params-cm (install.yaml): only the keys listed here are ours.
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: argocd-cmd-params-cm
+  labels:
+    app.kubernetes.io/name: argocd-cmd-params-cm
+    app.kubernetes.io/part-of: argocd
+data:
+  # TLS is terminated at the Gateway; argocd-server serves plain HTTP so the
+  # Gateway can talk to it on port 80 without a redirect loop.
+  server.insecure: "true"
+  # Let an ApplicationSet set its own applicationsSync policy (portal-tenants
+  # uses create-update so it never deletes client clusters' Applications).
+  applicationsetcontroller.enable.policy.override: "true"

@@ -1,0 +1,54 @@
+# Wave 4: one Application per client folder in tenants/<client>/,
+# deployed to namespace tenant-<client>. Add a client = add a folder.
+#
+# Removing a folder deletes the Application but NOT its TenantClusters
+# (preserveResourcesOnDeletion), so a client cluster is only torn down by
+# deleting its TenantCluster on purpose.
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: tenants
+  namespace: argocd
+  annotations:
+    argocd.argoproj.io/sync-wave: "4"
+spec:
+  goTemplate: true
+  goTemplateOptions: ["missingkey=error"]
+  syncPolicy:
+    preserveResourcesOnDeletion: true
+  generators:
+    - git:
+        repoURL: https://git.example.com/infrastructure/kubernetes.git
+        revision: main
+        directories:
+          - path: tenants/*
+          - path: tenants/_*
+            exclude: true
+  template:
+    metadata:
+      name: tenant-{{ .path.basename }}
+      labels:
+        platform.example.com/tenant: "{{ .path.basename }}"
+    spec:
+      project: tenants
+      source:
+        repoURL: https://git.example.com/infrastructure/kubernetes.git
+        targetRevision: main
+        path: "{{ .path.path }}"
+      destination:
+        server: https://kubernetes.default.svc
+        namespace: tenant-{{ .path.basename }}
+      syncPolicy:
+        automated:
+          # Removing a TenantCluster file must not delete a paying client's
+          # cluster by itself: prune it in the UI on purpose.
+          prune: false
+          selfHeal: true
+        # Labels the client namespace; the tenant-api Gateway only accepts
+        # routes from namespaces carrying it.
+        managedNamespaceMetadata:
+          labels:
+            platform.example.com/tenant: "{{ .path.basename }}"
+        syncOptions:
+          - CreateNamespace=true
+          - ServerSideApply=true

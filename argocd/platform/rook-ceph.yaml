@@ -1,0 +1,32 @@
+# Wave 0: Rook operator (no CephCluster yet)
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: rook-ceph
+  namespace: argocd
+  annotations:
+    argocd.argoproj.io/sync-wave: "0"
+spec:
+  project: platform
+  sources:
+    - repoURL: https://charts.rook.io/release
+      chart: rook-ceph
+      targetRevision: v1.21.3
+      helm:
+        releaseName: rook-ceph
+        valueFiles:
+          - $values/platform/rook-ceph/rook-values.yaml
+    - repoURL: https://git.example.com/infrastructure/kubernetes.git
+      targetRevision: main
+      ref: values
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: rook-ceph
+  # selfHeal reverts changes made outside Git. No prune: removing a manifest
+  # from Git leaves the object running until it is deleted on purpose.
+  syncPolicy:
+    automated:
+      selfHeal: true
+      prune: false
+    syncOptions:
+      - ServerSideApply=true

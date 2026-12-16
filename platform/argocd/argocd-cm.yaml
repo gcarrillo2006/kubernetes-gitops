@@ -1,0 +1,70 @@
+# Patch on the upstream argocd-cm (install.yaml): only the keys listed here are ours.
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: argocd-cm
+  labels:
+    app.kubernetes.io/name: argocd-cm
+    app.kubernetes.io/part-of: argocd
+data:
+  # add an additional local user with apiKey and login capabilities
+  #   apiKey - allows generating API keys
+  #   login - allows to login using UI
+  accounts.platform-admin: apiKey, login
+  # disables user. User is enabled by default
+  accounts.platform-admin.enabled: "false"
+  url: https://argocd.example.com
+  # Client secret: Secret argocd-oidc-authelia (sealed, labelled
+  # app.kubernetes.io/part-of: argocd so Argo CD may read it).
+  oidc.config: |
+    name: Authelia
+    issuer: https://auth.example.com
+    clientID: argocd
+    clientSecret: $argocd-oidc-authelia:clientSecret
+    cliClientID: argocd-cli
+    requestedScopes: ["openid", "profile", "email", "groups", "offline_access"]
+
+  # --- Health checks (README.md) ---
+  # Argo CD stopped assessing child Application health in 1.8. Restoring it
+  # makes the app-of-apps sync waves (argocd) wait for each wave.
+  resource.customizations.health.argoproj.io_Application: |
+    hs = { status = "Progressing", message = "" }
+    if obj.status ~= nil and obj.status.health ~= nil then
+      hs.status = obj.status.health.status
+      if obj.status.health.message ~= nil then hs.message = obj.status.health.message end
+    end
+    return hs
+  # Cluster API Operator providers (CoreProvider, InfrastructureProvider, ...):
+  # Healthy once the operator reports the provider Ready. A wildcard kind needs
+  # this structured key: ConfigMap keys cannot contain '*'.
+  resource.customizations: |
+    operator.cluster.x-k8s.io/*:
+      health.lua: |
+        hs = { status = "Progressing", message = "Waiting for the provider to be installed" }
+        if obj.status ~= nil and obj.status.conditions ~= nil then
+          for _, c in ipairs(obj.status.conditions) do
+            if c.type == "Ready" then
+              hs.message = c.message or ""
+              if c.status == "True" then hs.status = "Healthy" end
+            end
+          end
+        end
+        return hs
+  # TenantCluster (platform/cluster-provisioner): Progressing until the real
+  # cluster is available, Degraded on spec errors that retrying will not fix.
+  resource.customizations.health.platform.example.com_TenantCluster: |
+    hs = { status = "Progressing", message = "Waiting for status" }
+    if obj.status ~= nil and obj.status.conditions ~= nil then
+      for _, c in ipairs(obj.status.conditions) do
+        if c.type == "Ready" then
+          if c.message ~= nil then hs.message = c.message end
+          if c.status == "True" then
+            hs.status = "Healthy"
+          elseif c.reason == "InvalidSpec" or c.reason == "UnsupportedProvider" then
+            hs.status = "Degraded"
+          end
+        end
+      end
+    end
+    return hs

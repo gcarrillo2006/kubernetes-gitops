@@ -1,0 +1,39 @@
+# --- OS / editor noise
+.DS_Store
+.idea/
+.vscode/
+*.swp
+
+# --- Secrets: never in Git in plaintext. Seal them instead
+# (scripts/seal-secret.sh -> *.sealedsecret.yaml, which IS committed).
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+!platform/sealed-secrets/pub-cert.pem
+*.p12
+*.pfx
+id_rsa*
+id_ed25519*
+kubeconfig*
+*.kubeconfig
+htpasswd
+*.unsealed.yaml
+secret.yaml
+*-secret.yaml
+!*.sealedsecret.yaml
+# Sealed Secrets private-key backups (keep them OUTSIDE the repo)
+sealed-secrets-key*.yaml
+
+# --- This repo holds manifests only; source code and build output live in app repos
+target/
+__pycache__/
+node_modules/
+dist/
+bin/
+*.mp4
+
+# --- Local tooling
+.claude/settings.local.json
+.claude/worktrees/

@@ -1,0 +1,46 @@
+# Volumes Velero does NOT copy (their objects are still backed up).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: velero-volume-policy
+  namespace: velero
+data:
+  policy.yaml: |
+    version: v1
+    volumePolicies:
+      # Scratch space (emptyDir: tmp dirs, caches such as BuildKit's): empty
+      # again after a restore anyway.
+      - conditions:
+          volumeTypes: [emptyDir]
+        action:
+          type: skip
+      # Model caches (llm-serving, 80-100Gi): downloaded again on demand.
+      - conditions:
+          capacity: "80Gi,"
+        action:
+          type: skip
+      # PostgreSQL (CloudNativePG): a file copy of a running database is not
+      # consistent. The pg_dump backups (postgres-backups, gitea-db-backups) are.
+      - conditions:
+          pvcLabels:
+            app.kubernetes.io/managed-by: cloudnative-pg
+        action:
+          type: skip
+      # Metrics and Alertmanager state: rebuilt by scraping; not worth the upload.
+      - conditions:
+          pvcLabels:
+            app.kubernetes.io/managed-by: prometheus-operator
+        action:
+          type: skip
+      # Logs.
+      - conditions:
+          pvcLabels:
+            app.kubernetes.io/name: loki
+        action:
+          type: skip
+      # Valkey caches.
+      - conditions:
+          pvcLabels:
+            app: valkey
+        action:
+          type: skip

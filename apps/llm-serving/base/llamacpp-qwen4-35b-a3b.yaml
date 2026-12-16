@@ -1,0 +1,249 @@
+# Qwen4-35B-A3B abliterated (SC117) on the RTX 3080 Ti (12 GB) in kube-agent-gpu-02.
+#
+# Why llama.cpp + GGUF and not the .strata packs from
+# SC117/Qwen4-35B-A3B-abliterated-Strata:
+#   - .strata needs the Strata engine (no container image; slow prefill per the
+#     model card), and the only pack that fits 12 GB is "Compact" at 2.13 bpw,
+#     which fills the whole card and leaves no room for KV cache.
+#   - SC117/Qwen4-35B-A3B-abliterated-UD-GGUF is the same locked P3 abliteration
+#     recipe from the same author, and runs on stock llama.cpp (>= b12971, MTP
+#     drafter >= b13077).
+#   - It is a 35B MoE with only 3B active per token, so the routed experts can
+#     live in system RAM (64 GB on this node) while attention, shared weights,
+#     KV cache and as many experts as fit stay in VRAM. That lets us run a
+#     4-bit quant (UD-Q4_K_M) instead of a 2-bit one.
+#
+# Memory layout (UD-Q4_K_M ~22 GiB + PLE table ~10.7 GiB):
+#   - --fit on -> llama.cpp decides what stays in VRAM (PLE table, experts)
+#   - --fit on -> llama.cpp moves MoE experts to CPU until the rest fits in VRAM
+#   - --load-mode none -> weights are read once from NFS into RAM, not paged in from
+#     NFS on every cache miss
+#
+# GPU ownership: this node has one GPU and no time-slicing, shared with
+# vllm-architect-3080ti and comfyui-3080ti. Use apps/llm-serving/base/comfyui/switch-gpu.sh:
+#   ./switch-gpu.sh qwen4   3080 Ti -> this deployment
+#   ./switch-gpu.sh llm     both GPUs back to vLLM
+#
+# Endpoint (OpenAI-compatible):
+#   in-cluster: http://qwen4-3080ti-service.llm-serving.svc.cluster.local/v1
+#   LAN:        https://agent.example.com/v1   (model: qwen4-35b-a3b-abliterated)
+#   Thinking off: send BOTH in the request, or the chat template raises
+#   "Conflicting thinking settings" (the server defaults enable_thinking=true):
+#     "chat_template_kwargs": {"enable_thinking": false, "reasoning_effort": "off"}
+#   Thinking on:  "chat_template_kwargs": {"reasoning_effort": "high"}
+#
+# The refusal guardrails of this model are removed: keep it off the internet.
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: llamacpp-model-cache-pvc
+  namespace: llm-serving
+spec:
+  accessModes:
+    - ReadWriteMany
+  # nfs-node is served by kube-agent-gpu-02 itself, so weights load from local
+  # disk instead of across the network.
+  storageClassName: nfs-node
+  resources:
+    requests:
+      storage: 100Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: llamacpp-qwen4-3080ti
+  namespace: llm-serving
+  labels:
+    app: llamacpp-qwen4
+spec:
+  # replicas deliberately omitted: apps/llm-serving/base/comfyui/switch-gpu.sh owns the scale.
+  # Recreate: the old pod must free the only GPU before the new one can start.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: llamacpp-qwen4
+      gpu: rtx3080ti
+  template:
+    metadata:
+      labels:
+        app: llamacpp-qwen4
+        gpu: rtx3080ti
+    spec:
+      nodeSelector:
+        kubernetes.io/hostname: kube-agent-gpu-02
+      dnsPolicy: "None"
+      dnsConfig:
+        nameservers:
+          - 8.8.8.8
+          - 1.1.1.1
+      runtimeClassName: nvidia
+      automountServiceAccountToken: false
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+      # Downloads the weights once (~33 GiB); later starts only verify them.
+      - name: fetch-model
+        image: python:3.12.8-slim
+        command: ["sh", "-c"]
+        args:
+          - |
+            set -e
+            pip install --quiet --no-cache-dir "huggingface_hub[hf_xet]>=1.0"
+            hf download "$REPO" --include "$QUANT/*" --local-dir "/models/$(basename $REPO)"
+            ls -la "/models/$(basename $REPO)/$QUANT"
+        env:
+        - name: REPO
+          value: SC117/Qwen4-35B-A3B-abliterated-UD-GGUF
+        - name: QUANT
+          value: UD-Q4_K_M
+        - name: HF_HUB_DISABLE_TELEMETRY
+          value: "1"
+        - name: HF_TOKEN
+          valueFrom:
+            secretKeyRef:
+              name: hf-token-secret
+              key: token
+        resources:
+          requests:
+            cpu: "1"
+            memory: 1Gi
+          limits:
+            cpu: "4"
+            memory: 4Gi
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
+        volumeMounts:
+        - mountPath: /models
+          name: model-cache
+      containers:
+      - name: llama-server
+        # cuda13 build: the node runs driver 620 / CUDA 13.5. >= b13077 for MTP.
+        image: ghcr.io/ggml-org/llama.cpp:server-cuda13-b13151
+        imagePullPolicy: IfNotPresent
+        args:
+          - "--model"
+          - "/models/Qwen4-35B-A3B-abliterated-UD-GGUF/UD-Q4_K_M/Qwen4-35B-A3B-abliterated-UD-Q4_K_M-00001-of-00002.gguf"
+          - "--alias"
+          - "qwen4-35b-a3b-abliterated"
+          - "--host"
+          - "0.0.0.0"
+          - "--port"
+          - "30000"
+          - "--jinja"
+          # Auto-place tensors (MoE experts first) on CPU until the rest fits in
+          # 12 GB. Do NOT add --override-tensor / --n-cpu-moe here: in b13151
+          # --fit aborts when any tensor override is set ("tensor_buft_overrides
+          # already set by user") and then tries to put all 22 GiB in VRAM.
+          - "--fit"
+          - "on"
+          - "--ctx-size"
+          - "32768"
+          - "--cache-type-k"
+          - "q8_0"
+          - "--cache-type-v"
+          - "q8_0"
+          # Was --no-mmap before b13xxx: read weights into RAM once instead of
+          # paging them in from NFS on demand.
+          - "--load-mode"
+          - "none"
+          # Ryzen 9 3900X: 12 physical cores; SMT threads hurt CPU matmuls.
+          - "--threads"
+          - "12"
+          # Built-in MTP drafter (tier files carry the 2026-12-07 MTP layer).
+          - "--spec-type"
+          - "draft-mtp"
+          - "--metrics"
+        ports:
+        - containerPort: 30000
+          name: llama-api
+        # /health returns 503 while loading and 200 once the model is ready.
+        startupProbe:
+          httpGet:
+            path: /health
+            port: llama-api
+          initialDelaySeconds: 30
+          periodSeconds: 10
+          failureThreshold: 90 # 15 min to read ~33 GiB and warm up
+        readinessProbe:
+          httpGet:
+            path: /health
+            port: llama-api
+          periodSeconds: 10
+          timeoutSeconds: 5
+        livenessProbe:
+          httpGet:
+            path: /health
+            port: llama-api
+          periodSeconds: 30
+          timeoutSeconds: 10
+          failureThreshold: 4
+        resources:
+          # ~11 GiB PLE + up to ~15 GiB offloaded experts + buffers in RAM.
+          requests:
+            cpu: "6"
+            memory: 28Gi
+            nvidia.com/gpu: "1"
+          limits:
+            cpu: "12"
+            memory: 44Gi
+            nvidia.com/gpu: "1"
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
+        volumeMounts:
+        - mountPath: /models
+          name: model-cache
+          readOnly: true
+      volumes:
+      - name: model-cache
+        persistentVolumeClaim:
+          claimName: llamacpp-model-cache-pvc
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: qwen4-3080ti-service
+  namespace: llm-serving
+  labels:
+    app: llamacpp-qwen4
+spec:
+  type: ClusterIP
+  selector:
+    app: llamacpp-qwen4
+    gpu: rtx3080ti
+  ports:
+    - name: llama-api
+      port: 80
+      targetPort: 30000
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: agent-ingress
+  namespace: llm-serving
+  annotations:
+    cert-manager.io/cluster-issuer: letsencrypt-cloudflare
+    external-dns.alpha.kubernetes.io/cloudflare: "true"
+spec:
+  ingressClassName: cilium
+  tls:
+  - hosts:
+    - agent.example.com
+    secretName: agent-example-com-tls
+  rules:
+  - host: agent.example.com
+    http:
+      paths:
+      - path: /
+        pathType: Prefix
+        backend:
+          service:
+            name: qwen4-3080ti-service
+            port:
+              number: 80

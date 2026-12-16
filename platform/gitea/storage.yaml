@@ -1,0 +1,46 @@
+# Gitea's data volume (repositories, attachments, LFS, packages) on NFS,
+# ReadWriteMany so both Gitea replicas mount it. Bound statically to the
+# directory the dynamic RWO volume used before (gitea/gitea-shared-storage on
+# 10.10.1.10:/srv/nfs); Retain, so deleting these objects never deletes data.
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: gitea-shared-storage
+spec:
+  capacity:
+    storage: 20Gi
+  accessModes: [ReadWriteMany]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: nfs
+  # Two Gitea replicas on different nodes share this volume. Without these,
+  # a replica could cache "not found" for objects/refs the other just wrote
+  # (PR create/merge right after a push failed ~20% of the time).
+  # lookupcache=positive: never cache missing files; acdir*=0: always
+  # revalidate directory contents.
+  mountOptions: [nfsvers=4.2, hard, lookupcache=positive, acdirmin=0, acdirmax=0]
+  claimRef:
+    namespace: gitea
+    name: gitea-shared-storage
+  csi:
+    driver: nfs.csi.k8s.io
+    volumeHandle: 10.10.1.10#srv/nfs#gitea/gitea-shared-storage#gitea-shared-storage#retain
+    volumeAttributes:
+      server: 10.10.1.10
+      share: /srv/nfs
+      subDir: gitea/gitea-shared-storage
+      onDelete: retain
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: gitea-shared-storage
+  namespace: gitea
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  storageClassName: nfs
+  volumeName: gitea-shared-storage
+  accessModes: [ReadWriteMany]
+  resources:
+    requests:
+      storage: 20Gi

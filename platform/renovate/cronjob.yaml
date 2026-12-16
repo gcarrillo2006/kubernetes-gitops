@@ -1,0 +1,87 @@
+# Self-hosted Renovate for git.example.com. Every 2 hours it scans all repos of
+# the "infrastructure" organization and opens PRs for newer versions. Repos
+# without a renovate.json get an onboarding PR first.
+# Identity: Gitea user renovate-bot (restricted; write on the infrastructure repos).
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: renovate
+  namespace: renovate
+spec:
+  schedule: "17 */2 * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 2
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      activeDeadlineSeconds: 3600
+      ttlSecondsAfterFinished: 86400
+      template:
+        metadata:
+          labels:
+            app: renovate
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 12021
+            runAsGroup: 12021
+            fsGroup: 12021
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: renovate
+              image: ghcr.io/renovatebot/renovate:45.30.1
+              env:
+                - name: RENOVATE_PLATFORM
+                  value: gitea
+                - name: RENOVATE_ENDPOINT
+                  value: https://git.example.com/api/v1/
+                - name: RENOVATE_AUTODISCOVER
+                  value: "true"
+                - name: RENOVATE_AUTODISCOVER_FILTER
+                  value: infrastructure/*
+                - name: RENOVATE_GIT_AUTHOR
+                  value: Renovate Bot <renovate-bot@git.example.com>
+                - name: RENOVATE_ONBOARDING
+                  value: "true"
+                - name: RENOVATE_REPOSITORY_CACHE
+                  value: enabled
+                - name: RENOVATE_BASE_DIR
+                  value: /tmp/renovate
+                # git.example.com resolves to a private IP; allow it explicitly.
+                - name: RENOVATE_HOST_RULES
+                  value: '[{"matchHost":"git.example.com","allowInternal":true}]'
+                - name: LOG_LEVEL
+                  value: info
+                # Root filesystem is read-only: git/npm config and caches go to /tmp.
+                - name: HOME
+                  value: /tmp/home
+                - name: XDG_CACHE_HOME
+                  value: /tmp/cache
+              envFrom:
+                # RENOVATE_TOKEN (renovate-bot). Optional GITHUB_COM_TOKEN can be
+                # added to the same Secret to lift GitHub's anonymous rate limit.
+                - secretRef:
+                    name: renovate-token
+              resources:
+                requests:
+                  cpu: 250m
+                  memory: 512Mi
+                limits:
+                  memory: 2Gi
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: ["ALL"]
+              volumeMounts:
+                # Renovate writes only under /tmp (RENOVATE_BASE_DIR, caches).
+                - name: work
+                  mountPath: /tmp
+          volumes:
+            - name: work
+              emptyDir:
+                sizeLimit: 5Gi

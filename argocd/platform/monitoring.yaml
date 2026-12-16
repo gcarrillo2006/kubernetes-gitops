@@ -1,0 +1,33 @@
+# Wave 2: Prometheus, Grafana, Alertmanager and exporters
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: monitoring
+  namespace: argocd
+  annotations:
+    argocd.argoproj.io/sync-wave: "2"
+spec:
+  project: platform
+  sources:
+    - repoURL: https://prometheus-community.github.io/helm-charts
+      chart: kube-prometheus-stack
+      targetRevision: 92.11.0
+      helm:
+        releaseName: kube-prometheus-stack
+        valueFiles:
+          - $values/platform/monitoring/kube-prometheus-stack-values.yaml
+    - repoURL: https://git.example.com/infrastructure/kubernetes.git
+      targetRevision: main
+      ref: values
+      path: platform/monitoring
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: monitoring
+  # selfHeal reverts changes made outside Git. No prune: removing a manifest
+  # from Git leaves the object running until it is deleted on purpose.
+  syncPolicy:
+    automated:
+      selfHeal: true
+      prune: false
+    syncOptions:
+      - ServerSideApply=true

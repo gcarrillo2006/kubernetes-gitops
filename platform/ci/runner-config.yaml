@@ -1,0 +1,21 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: gitea-runner-config
+data:
+  config.yaml: |
+    log:
+      level: info
+    runner:
+      file: .runner
+      # One build at a time: a release Rust build uses most of gpu-02.
+      capacity: 1
+      timeout: 2h
+      # Jobs with `runs-on: gpu02` run directly in the runner container (host
+      # mode, no Docker daemon). Images are built by the BuildKit sidecar.
+      labels:
+        - "gpu02:host"
+    cache:
+      enabled: false
+    host:
+      workdir_parent: /data/work

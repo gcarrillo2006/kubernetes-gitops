@@ -1,0 +1,86 @@
+# Default-deny network policies for the application namespaces.
+#
+# These are CiliumNetworkPolicy rather than networking.k8s.io/v1 NetworkPolicy
+# on purpose. Traffic from a Cilium Gateway/Ingress does not reach a backend
+# pod with the client's identity - it arrives from the cilium-envoy proxy,
+# which carries the reserved "ingress" identity. Plain NetworkPolicy has no way
+# to name that, so a stock default-deny silently blackholes every Gateway route
+# in this cluster. Cilium's fromEntities handles it directly.
+#
+# Entities used below:
+#   ingress              cilium-envoy, i.e. anything arriving via a Gateway or
+#                        Ingress (platform/registry, platform/monitoring, apps)
+#   host / remote-node   the kubelet on this node and on the others. Required
+#                        for liveness/readiness probes, which originate in the
+#                        node's netns, not in a pod. Forgetting these is the
+#                        usual reason a "correct" policy makes pods go
+#                        CrashLoopBackOff on their first probe.
+#   world                anything outside the cluster
+#
+# Cilium semantics: an endpoint selected by a policy that carries ANY ingress
+# rule is default-deny for ingress, and likewise for egress. A section that is
+# absent is left unrestricted - so the policies below that omit "egress" only
+# constrain inbound traffic.
+#
+# Deliberately NOT covered, because the blast radius outweighs the benefit:
+#   kube-system      cilium, coredns and the operator; a wrong rule here takes
+#                    the cluster's networking down with it
+#   monitoring       Prometheus scrapes every namespace, so a default-deny
+#                    egress would have to re-enumerate the whole cluster
+#   cert-manager, gateway-system, and argocd once deployed
+#
+# Roll these out ONE AT A TIME and verify between each:
+#   kubectl apply -f platform/network-policies/networkpolicies.yaml
+#   kubectl -n <ns> get pods -w          # probes still passing?
+#   cilium monitor --type drop           # (on a node) what is actually dropped
+# To back a single policy out:
+#   kubectl -n <ns> delete ciliumnetworkpolicy <name>
+---
+# registry: the only writer is a Gateway route; the only other legitimate
+# client is containerd on the nodes pulling images.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: registry
+  namespace: registry
+spec:
+  endpointSelector: {}
+  ingress:
+    # registry.example.com, through registry-gateway's envoy.
+    - fromEntities:
+        - ingress
+      toPorts:
+        - ports:
+            - port: "5000"
+              protocol: TCP
+    # Two distinct things arrive from the node netns and both matter:
+    # the kubelet's TCP probes, and containerd pulling images for every pod
+    # in the cluster that uses registry.example.com.
+    - fromEntities:
+        - host
+        - remote-node
+      toPorts:
+        - ports:
+            - port: "5000"
+              protocol: TCP
+    # The debug listener is unauthenticated, so it stays reachable only from
+    # Prometheus - never from the Gateway. See platform/registry/registry.yaml.
+    - fromEndpoints:
+        - matchLabels:
+            io.kubernetes.pod.namespace: monitoring
+      toPorts:
+        - ports:
+            - port: "5001"
+              protocol: TCP
+  egress:
+    # Storage is a local topolvm volume, so DNS is genuinely all it needs.
+    - toEndpoints:
+        - matchLabels:
+            io.kubernetes.pod.namespace: kube-system
+            k8s-app: kube-dns
+      toPorts:
+        - ports:
+            - port: "53"
+              protocol: UDP
+            - port: "53"
+              protocol: TCP

@@ -1,0 +1,7 @@
+# One file per ClusterClass, named after it. TenantClusters pick one with
+# spec.proxmox.bootstrap (cluster-provisioner): talos (default) or kubeadm.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - proxmox-talos.yaml     # Talos Linux, template from vm-templates/talos-template-job.yaml
+  - proxmox-kubeadm.yaml   # Ubuntu + kubeadm, template from vm-templates/ubuntu-build-job.yaml

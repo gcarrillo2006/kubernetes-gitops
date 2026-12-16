@@ -1,0 +1,26 @@
+# Argo CD manages itself: upstream install.yaml at the running version, with our
+# ConfigMap keys patched on top (argocd-*.yaml) and its exposure (exposure.yaml).
+#
+# Access: https://argocd.example.com - external-dns creates a DNS-only Cloudflare
+# record pointing at the Gateway's private, BGP-advertised LAN VIP, so it is not
+# reachable from the internet. Login is via Authelia (OIDC, platform/authelia);
+# the built-in admin user stays as break-glass. CLI:
+#   argocd login argocd.example.com --sso --grpc-web
+#
+# Upgrade: bump the version in the URL below (Renovate does it) and merge.
+# If a change ever breaks Argo CD so it cannot sync its own fix, apply this
+# folder once by hand: kubectl apply -k platform/argocd --server-side
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: argocd
+resources:
+  # renovate: datasource=github-releases depName=argoproj/argo-cd
+  - https://raw.githubusercontent.com/argoproj/argo-cd/v3.6.4/manifests/install.yaml
+  - exposure.yaml
+  - repo-git-kubernetes.sealedsecret.yaml
+  - repo-git-tenants.sealedsecret.yaml
+  - argocd-oidc-authelia.sealedsecret.yaml
+patches:
+  - path: argocd-cm.yaml
+  - path: argocd-cmd-params-cm.yaml
+  - path: argocd-rbac-cm.yaml

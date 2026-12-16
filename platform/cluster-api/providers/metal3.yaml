@@ -1,0 +1,19 @@
+# CAPM3: provider "baremetal", plus the Metal3 IPAM provider it uses for
+# node addresses (clusterctl installs both together).
+apiVersion: operator.cluster.x-k8s.io/v1alpha2
+kind: InfrastructureProvider
+metadata:
+  name: metal3
+  namespace: capm3-system
+spec:
+  # renovate: datasource=docker depName=metal3-io/cluster-api-provider-metal3 packageName=quay.io/metal3-io/cluster-api-provider-metal3
+  version: v1.14.3
+---
+apiVersion: operator.cluster.x-k8s.io/v1alpha2
+kind: IPAMProvider
+metadata:
+  name: metal3
+  namespace: capm3-system
+spec:
+  # renovate: datasource=docker depName=metal3-io/ip-address-manager packageName=quay.io/metal3-io/ip-address-manager
+  version: v1.14.3

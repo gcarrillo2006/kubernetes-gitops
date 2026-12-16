@@ -1,0 +1,154 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vllm-architect-3080ti
+  namespace: llm-serving
+  labels:
+    app: vllm-architect
+spec:
+  # replicas deliberately omitted: apps/llm-serving/base/comfyui/switch-gpu.sh and the
+  # comfyui-idle-return CronJob own the scale (GPU handover with ComfyUI).
+  # There is exactly one GPU in this cluster and this pod holds it.
+  # A RollingUpdate would round maxSurge up to 1 and maxUnavailable
+  # down to 0, so it would try to start the replacement while the
+  # old pod still owns nvidia.com/gpu - the new pod stays Pending
+  # forever and the rollout never completes. Recreate frees the GPU
+  # first, at the cost of a model-reload window.
+  strategy:
+    type: Recreate
+  # gpu is part of the selector: with app alone, the 3090 and 3080 Ti
+  # deployments each matched the other's pods (kubectl exec/logs deploy/...
+  # hit the wrong GPU). Selectors are immutable: changing this means
+  # `kubectl delete deploy <name> --cascade=orphan` and re-applying.
+  selector:
+    matchLabels:
+      app: vllm-architect
+      gpu: rtx3080ti
+  template:
+    metadata:
+      labels:
+        app: vllm-architect
+        gpu: rtx3080ti
+    spec:
+      dnsPolicy: "None"
+      dnsConfig:
+        nameservers:
+          - 8.8.8.8
+          - 1.1.1.1
+      runtimeClassName: nvidia # Use NVIDIA Container Runtime for GPU access  
+      # These pods serve models; they never call the Kubernetes API.
+      automountServiceAccountToken: false
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+      - name: vllm-container
+        image: vllm/vllm-openai:latest # VLLM image with CUDA 13.x support
+        imagePullPolicy: IfNotPresent
+        args:
+          - "--model"
+          - "Qwen/Qwen3-14B-AWQ"
+          - "--kv-cache-dtype"
+          - "fp8" # Cuts KV cache memory footprint exactly in half
+          - "--enforce-eager"
+          - "--language-model-only" # Disables memory-mapped prefill to avoid OOM
+          - "--max-model-len"
+          - "4096" # Lower to 4K or 8K max to prevent OOM
+          - "--gpu-memory-utilization"
+          - "0.90" # Claims 90% of the VRAM remaining after weights load
+          - "--reasoning-parser"
+          - "qwen3" # Enables native Qwen3.6 long-form CoT parsing
+          - "--port"
+          - "30000"
+          - "--host"
+          - "0.0.0.0"
+        env:
+        - name: VLLM_ATTENTION_BACKEND
+          value: "FLASH_ATTN"
+        - name: HUGGING_FACE_HUB_TOKEN
+          valueFrom:
+            secretKeyRef:
+              name: hf-token-secret
+              key: token
+        
+        ports:
+        - containerPort: 30000
+          name: architect-api
+          
+        # 3. Liveness/Readiness probes ensure traffic only hits the model when loaded
+        startupProbe:
+          httpGet:
+            path: /v1/models
+            port: architect-api
+          initialDelaySeconds: 60  # Wait 60 seconds before attempting the first check
+          periodSeconds: 20        # Re-verify progress every 20 seconds
+          failureThreshold: 45     # 45 * 20s = 15 min after the initial delay: loading 20 GB of weights from NFS alone takes ~5 min
+
+        readinessProbe:
+          httpGet:
+            path: /v1/models
+            port: architect-api
+          periodSeconds: 10
+          timeoutSeconds: 5
+
+        livenessProbe:
+          httpGet:
+            path: /v1/models
+            port: architect-api
+          initialDelaySeconds: 20
+          timeoutSeconds: 10
+          periodSeconds: 30
+          
+        resources:
+          limits:
+            cpu: "8"
+            memory: 32Gi
+            nvidia.com/gpu: "1" # Attaches 1 RTX 3090 GPU via NVIDIA Device Plugin
+          requests:
+            cpu: "4"
+            memory: 16Gi
+            nvidia.com/gpu: "1"
+            
+        # Deliberately *not* runAsNonRoot / readOnlyRootFilesystem: these images
+        # cache weights under /root/.cache and torch compiles kernels onto the
+        # root filesystem at startup. Dropping capabilities and blocking
+        # privilege escalation costs the GPU runtime nothing.
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
+        # 4. Use shared memory to prevent PyTorch/CUDA shared memory crashes
+        volumeMounts:
+        - mountPath: /dev/shm
+          name: dshm
+        - mountPath: /root/.cache
+          name: cache-volume
+          
+      volumes:
+      - name: dshm
+        emptyDir:
+          medium: Memory
+      - name: cache-volume
+        persistentVolumeClaim:
+          claimName: vllm-model-cache-pvc
+---
+# The 3080 Ti serves a different model (Qwen3-14B), so it gets its own Service
+# instead of sharing vllm-service. Same app label and port name, so the vLLM
+# ServiceMonitor scrapes it too. In-cluster URL:
+#   http://vllm-3080ti-service.llm-serving.svc.cluster.local
+apiVersion: v1
+kind: Service
+metadata:
+  name: vllm-3080ti-service
+  namespace: llm-serving
+  labels:
+    app: vllm-architect
+spec:
+  type: ClusterIP
+  selector:
+    app: vllm-architect
+    gpu: rtx3080ti
+  ports:
+    - name: architect-api
+      port: 80
+      targetPort: 30000

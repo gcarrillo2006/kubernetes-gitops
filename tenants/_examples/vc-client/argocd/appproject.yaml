@@ -1,0 +1,19 @@
+# The client's apps (tenants/<client>/apps/*) may deploy only into the
+# client's own cluster, registered in Argo CD as "tenant-<client>".
+# Rename "vc-client" to the client's folder name in both places.
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: tenant-vc-client
+  namespace: argocd
+spec:
+  description: vc-client workloads
+  sourceRepos:
+    - https://git.example.com/infrastructure/kubernetes.git
+  destinations:
+    - name: tenant-vc-client
+      namespace: "*"
+  clusterResourceWhitelist:
+    - { group: "", kind: Namespace }
+  namespaceResourceWhitelist:
+    - { group: "*", kind: "*" }

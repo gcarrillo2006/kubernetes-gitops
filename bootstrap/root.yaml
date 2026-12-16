@@ -1,0 +1,29 @@
+# The only object applied by hand. Everything else under argocd/ is
+# managed from here (app of apps):
+#   kubectl apply -k platform/argocd --server-side   # Argo CD + config + health checks
+#   kubectl apply -f bootstrap/root.yaml --server-side --field-manager=homelab
+#
+# Child Applications deliberately have NO resources-finalizer: deleting one
+# (or removing its file) orphans its resources instead of deleting them. That
+# matters most for cluster-api-operator (a cascade would remove the CAPI CRDs
+# and every Cluster) and for tenants (a cascade would delete client clusters).
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: root
+  namespace: argocd
+spec:
+  project: default
+  source:
+    repoURL: https://git.example.com/infrastructure/kubernetes.git
+    targetRevision: main
+    path: argocd
+    directory:
+      recurse: true
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: argocd
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true

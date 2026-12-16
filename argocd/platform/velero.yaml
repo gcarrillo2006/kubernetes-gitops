@@ -1,0 +1,32 @@
+# Wave 2: Velero backups to Cloudflare R2 (platform/velero).
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: velero
+  namespace: argocd
+  annotations:
+    argocd.argoproj.io/sync-wave: "2"
+spec:
+  project: platform
+  sources:
+    - repoURL: https://vmware-tanzu.github.io/helm-charts
+      chart: velero
+      targetRevision: 12.2.6
+      helm:
+        releaseName: velero
+        valueFiles:
+          - $values/platform/velero/values.yaml
+    - repoURL: https://git.example.com/infrastructure/kubernetes.git
+      targetRevision: main
+      ref: values
+      path: platform/velero
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: velero
+  # No prune: Velero's Backup objects are created by its schedule, not by Git.
+  syncPolicy:
+    automated:
+      selfHeal: true
+      prune: false
+    syncOptions:
+      - ServerSideApply=true

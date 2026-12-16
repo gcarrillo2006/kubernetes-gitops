@@ -1,0 +1,36 @@
+# Wave 2: Gitea (this repository's host), its database and backups
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: gitea
+  namespace: argocd
+  annotations:
+    argocd.argoproj.io/sync-wave: "2"
+spec:
+  project: platform
+  sources:
+    - repoURL: https://dl.gitea.com/charts/
+      chart: gitea
+      targetRevision: 12.7.0
+      helm:
+        releaseName: gitea
+        valueFiles:
+          - $values/platform/gitea/gitea-values.yaml
+    - repoURL: https://git.example.com/infrastructure/kubernetes.git
+      targetRevision: main
+      ref: values
+      path: platform/gitea
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: gitea
+  # selfHeal reverts changes made outside Git. No prune: removing a manifest
+  # from Git leaves the object running until it is deleted on purpose.
+  # Argo CD reads this repo from Gitea: if a Gitea change breaks it, Argo CD
+  # cannot sync the fix - roll back with `helm template` + kubectl as a last resort
+  # (see platform/gitea/README.md).
+  syncPolicy:
+    automated:
+      selfHeal: true
+      prune: false
+    syncOptions:
+      - ServerSideApply=true

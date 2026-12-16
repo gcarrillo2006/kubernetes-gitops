@@ -1,0 +1,61 @@
+# systemd unit for Grafana Alloy on the external etcd hosts
+# (10.10.4.11, 10.10.4.12, 10.10.4.13).
+#
+# Install to /etc/systemd/system/alloy.service - see ../README.md for the
+# full sequence, including the two values in config.alloy that must be
+# checked against the real hosts first.
+
+[Unit]
+Description=Grafana Alloy - ships the etcd host journal to the cluster's Loki
+Documentation=https://grafana.com/docs/alloy/
+Wants=network-online.target
+After=network-online.target
+# Not a hard dependency on etcd: if etcd fails to start, its journal entries
+# explaining why are exactly what this needs to be running to capture.
+
+[Service]
+Type=simple
+User=alloy
+Group=alloy
+# Membership in systemd-journal is what lets a non-root user read the journal.
+SupplementaryGroups=systemd-journal
+
+Environment=ALLOY_DEPLOY_MODE=deb
+ExecStart=/usr/local/bin/alloy run \
+    --storage.path=/var/lib/alloy \
+    --server.http.listen-addr=127.0.0.1:12345 \
+    /etc/alloy/config.alloy
+
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=always
+RestartSec=10
+TimeoutStopSec=20
+
+# This reads the journal and makes one outbound HTTPS connection. It needs
+# nothing else, so it gets nothing else.
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+# ProtectSystem=strict makes everything read-only except what is listed here:
+# the cursor and WAL directory.
+ReadWritePaths=/var/lib/alloy
+
+# Keep the collector from ever competing with etcd for resources. etcd is
+# latency-critical and shares these machines with nothing else that matters;
+# log shipping is strictly less important than consensus.
+MemoryMax=256M
+CPUQuota=25%
+Nice=10
+IOSchedulingClass=idle
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,207 @@
+# Grafana Alloy - the log collector that feeds Loki.
+#
+# Runs as a DaemonSet in `monitoring`, tailing every container's log file from
+# /var/log/pods on each node and pushing to the Loki Service.
+#
+# Install:
+#   helm repo add grafana https://grafana.github.io/helm-charts
+#   helm repo update
+#   helm upgrade --install alloy grafana/alloy \
+#     --namespace monitoring \
+#     --version 1.16.0 \
+#     --values platform/logging/alloy-values.yaml \
+#     --wait --timeout 10m
+#
+# Why `monitoring` and not a new namespace: tailing pod logs means mounting
+# /var/log from the host, and `monitoring` is one of the namespaces excluded
+# from the disallow-host-path Kyverno ValidatingPolicy. In any other namespace
+# this DaemonSet would generate a policy finding on every node. (The policies
+# are all Audit, so it would not be blocked - but a finding nobody intends is
+# noise that trains people to ignore the report.)
+#
+# The alternative is loki.source.kubernetes, which reads logs through the
+# kubelet API and needs no hostPath at all. It is not used here because it
+# polls per pod, adds apiserver load that scales with pod count, and can miss
+# lines across log rotation. File tailing is the conventional choice and the
+# one Loki's own docs assume.
+
+crds:
+  # The Prometheus Operator CRDs already exist from kube-prometheus-stack;
+  # letting this chart install its own copy would fight over ownership.
+  create: false
+
+controller:
+  type: daemonset
+  # Tolerate the control-plane taint so kube-server-01..03 logs are collected
+  # too - the apiserver, scheduler and controller-manager all log there, and
+  # those are the ones worth having when something breaks.
+  tolerations:
+    - operator: Exists
+
+  volumes:
+    extra:
+      # Backing store for alloy.storagePath. hostPath rather than emptyDir on
+      # purpose: this holds the positions file recording how far Alloy has read
+      # into each log. An emptyDir is wiped whenever the pod restarts, and
+      # Alloy would then re-read every current log file from the top and push
+      # duplicates of everything still on disk into Loki. A hostPath survives
+      # the restart, so a rolled DaemonSet resumes where it left off.
+      #
+      # DirectoryOrCreate so the kubelet creates /var/lib/alloy on first run;
+      # Alloy runs as root here, so it can write to it.
+      - name: alloy-storage
+        hostPath:
+          path: /var/lib/alloy
+          type: DirectoryOrCreate
+
+alloy:
+  # Alloy's own metrics endpoint.
+  listenPort: 12345
+
+  # Alloy needs a writable directory for its WAL and, more importantly, the
+  # positions file that records how far it has read into each log file. The
+  # default is /tmp/alloy, which does not exist under
+  # readOnlyRootFilesystem: true - the first deploy crash-looped on
+  #   Error: failed to create the remotecfg service: mkdir /tmp/alloy: read-only file system
+  # Pointing it at an explicitly mounted volume fixes that without giving up
+  # the read-only root.
+  storagePath: /var/lib/alloy
+
+  mounts:
+    # /var/log/pods/<ns>_<pod>_<uid>/<container>/*.log - the actual files.
+    varlog: true
+    # containerd writes through /var/log/pods, so the docker path is not
+    # needed; this cluster runs containerd 2.x on every node.
+    dockercontainers: false
+    extra:
+      - name: alloy-storage
+        mountPath: /var/lib/alloy
+
+  # The node name is not available to Alloy any other way: sys.env("HOSTNAME")
+  # inside a pod is the POD name, not the node. The downward API is the only
+  # reliable source, and the field selector below depends on it being right -
+  # get it wrong and every Alloy instance silently tails nothing.
+  extraEnv:
+    - name: NODE_NAME
+      valueFrom:
+        fieldRef:
+          fieldPath: spec.nodeName
+
+  securityContext:
+    # Log files under /var/log/pods are owned by root and are not world
+    # readable, so the collector has to run as root to tail them. This is the
+    # one Kyverno policy this component cannot satisfy
+    # (require-run-as-nonroot) and it is inherent to file-based collection,
+    # not an oversight - switching to loki.source.kubernetes is the only way
+    # to avoid it, at the cost described in the header.
+    runAsUser: 0
+    runAsGroup: 0
+    readOnlyRootFilesystem: true
+    allowPrivilegeEscalation: false
+    capabilities:
+      drop:
+        - ALL
+    seccompProfile:
+      type: RuntimeDefault
+
+  resources:
+    requests:
+      cpu: 50m
+      memory: 128Mi
+    limits:
+      memory: 768Mi
+
+  configMap:
+    content: |-
+      // ---------------------------------------------------------------------
+      // Pod log collection
+      // ---------------------------------------------------------------------
+
+      discovery.kubernetes "pods" {
+        role = "pod"
+
+        // Only this node's pods. Without this every Alloy instance discovers
+        // every pod in the cluster and then finds no local files for most of
+        // them - wasted work on all 8 nodes.
+        selectors {
+          role  = "pod"
+          field = "spec.nodeName=" + sys.env("NODE_NAME")
+        }
+      }
+
+      discovery.relabel "pod_logs" {
+        targets = discovery.kubernetes.pods.targets
+
+        rule {
+          source_labels = ["__meta_kubernetes_namespace"]
+          target_label  = "namespace"
+        }
+        rule {
+          source_labels = ["__meta_kubernetes_pod_name"]
+          target_label  = "pod"
+        }
+        rule {
+          source_labels = ["__meta_kubernetes_pod_container_name"]
+          target_label  = "container"
+        }
+        rule {
+          source_labels = ["__meta_kubernetes_pod_node_name"]
+          target_label  = "node"
+        }
+        // The repo-wide convention is an `app` label on every workload, so
+        // carrying it through makes queries match how the manifests read.
+        rule {
+          source_labels = ["__meta_kubernetes_pod_label_app"]
+          target_label  = "app"
+        }
+        // Build the on-disk path the kubelet uses.
+        rule {
+          source_labels = ["__meta_kubernetes_pod_uid", "__meta_kubernetes_pod_container_name"]
+          separator     = "/"
+          action        = "replace"
+          replacement   = "/var/log/pods/*$1/*.log"
+          target_label  = "__path__"
+        }
+      }
+
+      local.file_match "pod_logs" {
+        path_targets = discovery.relabel.pod_logs.output
+      }
+
+      loki.source.file "pod_logs" {
+        targets    = local.file_match.pod_logs.targets
+        forward_to = [loki.process.pod_logs.receiver]
+      }
+
+      loki.process "pod_logs" {
+        // Kubelet writes CRI format: "<ts> <stream> <P|F> <line>". Parsing it
+        // gives Loki the real timestamp instead of ingest time, and strips the
+        // prefix so the log line reads normally in Explore.
+        stage.cri {}
+
+        forward_to = [loki.write.default.receiver]
+      }
+
+      // ---------------------------------------------------------------------
+      // Output
+      // ---------------------------------------------------------------------
+
+      loki.write "default" {
+        endpoint {
+          // The chart's gateway is disabled, so this is the single binary's
+          // own Service (platform/logging/loki-values.yaml).
+          url = "http://loki.monitoring.svc.cluster.local:3100/loki/api/v1/push"
+        }
+      }
+
+      // Alloy's own internal metrics, scraped by the ServiceMonitor below.
+      logging {
+        level  = "info"
+        format = "logfmt"
+      }
+
+serviceMonitor:
+  # Alloy reports what it is tailing and whether pushes to Loki are failing -
+  # loki_write_dropped_entries_total is the one that matters.
+  enabled: true
+  interval: 60s

@@ -1,0 +1,25 @@
+# Wave 2: private image registry
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: registry
+  namespace: argocd
+  annotations:
+    argocd.argoproj.io/sync-wave: "2"
+spec:
+  project: platform
+  source:
+    repoURL: https://git.example.com/infrastructure/kubernetes.git
+    targetRevision: main
+    path: platform/registry
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: registry
+  # selfHeal reverts changes made outside Git. No prune: removing a manifest
+  # from Git leaves the object running until it is deleted on purpose.
+  syncPolicy:
+    automated:
+      selfHeal: true
+      prune: false
+    syncOptions:
+      - ServerSideApply=true

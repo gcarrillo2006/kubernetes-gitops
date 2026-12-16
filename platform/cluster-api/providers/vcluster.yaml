@@ -1,0 +1,16 @@
+# CAPVC: virtual clusters (TenantCluster provider: vcluster). Each VCluster
+# object makes CAPVC install the vcluster Helm chart into the tenant namespace;
+# the chart version and values come from the cluster-provisioner operator.
+#
+# Contract v1beta1: CAPI v1.14 still accepts it (compatible with v1beta2 until
+# v1beta1 is end of life); re-check before a CAPI upgrade.
+# RBAC: upstream binds CAPVC to cluster-admin, because Helm installs the
+# vcluster's own ClusterRoles/Bindings (that needs bind/escalate anyway).
+apiVersion: operator.cluster.x-k8s.io/v1alpha2
+kind: InfrastructureProvider
+metadata:
+  name: vcluster
+  namespace: capv-system
+spec:
+  # renovate: datasource=github-releases depName=loft-sh/cluster-api-provider-vcluster
+  version: v0.3.0

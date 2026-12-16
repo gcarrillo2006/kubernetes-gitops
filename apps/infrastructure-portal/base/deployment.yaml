@@ -1,0 +1,96 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: infrastructure-portal
+  namespace: infrastructure-portal
+  labels: { app: infrastructure-portal }
+spec:
+  replicas: 2
+  selector:
+    matchLabels: { app: infrastructure-portal }
+  strategy:
+    rollingUpdate: { maxUnavailable: 0, maxSurge: 1 }
+  template:
+    metadata:
+      labels: { app: infrastructure-portal }
+    spec:
+      serviceAccountName: infrastructure-portal
+      imagePullSecrets: [{ name: registry-pull }]
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile: { type: RuntimeDefault }
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels: { app: infrastructure-portal }
+      containers:
+        - name: portal
+          image: registry.example.com/platform/infrastructure-portal:v0.1.0
+          ports: [{ name: http, containerPort: 8080 }]
+          env:
+            - { name: PORTAL_BASE_URL, value: https://infrastructure.example.com }
+            - { name: PLANS_FILE, value: /etc/portal/plans.json }
+            - { name: GITEA_URL, value: http://gitea-http.gitea.svc:3000 }
+            - { name: TENANTS_REPO, value: infrastructure/tenants }
+            - { name: PUBLIC_DOMAIN, value: example.com }
+            - name: DATABASE_URL
+              valueFrom: { secretKeyRef: { name: portal-db-app, key: uri } }
+            # Optional until created: without them the portal runs with
+            # sign-in, checkout or provisioning switched off.
+            - name: GITEA_TOKEN
+              valueFrom: { secretKeyRef: { name: portal-gitea, key: token, optional: true } }
+            - name: STRIPE_SECRET_KEY
+              valueFrom: { secretKeyRef: { name: portal-stripe, key: secret-key, optional: true } }
+            - name: STRIPE_WEBHOOK_SECRET
+              valueFrom: { secretKeyRef: { name: portal-stripe, key: webhook-secret, optional: true } }
+            - name: SMTP_HOST
+              valueFrom: { secretKeyRef: { name: portal-smtp, key: host, optional: true } }
+            - name: SMTP_PORT
+              valueFrom: { secretKeyRef: { name: portal-smtp, key: port, optional: true } }
+            - name: SMTP_USERNAME
+              valueFrom: { secretKeyRef: { name: portal-smtp, key: username, optional: true } }
+            - name: SMTP_PASSWORD
+              valueFrom: { secretKeyRef: { name: portal-smtp, key: password, optional: true } }
+            - name: SMTP_FROM
+              valueFrom: { secretKeyRef: { name: portal-smtp, key: from, optional: true } }
+          readinessProbe:
+            httpGet: { path: /readyz, port: http }
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: { path: /healthz, port: http }
+            periodSeconds: 20
+          resources:
+            requests: { cpu: 20m, memory: 32Mi }
+            limits: { memory: 128Mi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+          volumeMounts:
+            - { name: plans, mountPath: /etc/portal, readOnly: true }
+      volumes:
+        - name: plans
+          configMap: { name: portal-plans }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: infrastructure-portal
+  namespace: infrastructure-portal
+spec:
+  selector: { app: infrastructure-portal }
+  ports: [{ name: http, port: 80, targetPort: http }]
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: infrastructure-portal
+  namespace: infrastructure-portal
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels: { app: infrastructure-portal }

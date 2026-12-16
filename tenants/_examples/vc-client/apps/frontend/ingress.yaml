@@ -1,0 +1,19 @@
+# Created inside the vcluster; the syncer copies it to the host namespace,
+# where Cilium serves it. Use a hostname under the client's own subdomain.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: frontend
+spec:
+  ingressClassName: cilium
+  rules:
+    - host: frontend.vc-client.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: frontend
+                port:
+                  number: 80

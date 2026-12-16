@@ -1,0 +1,23 @@
+# Wave 1: Barman Cloud plugin for CloudNativePG (platform/cnpg-barman-cloud).
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: cnpg-barman-cloud
+  namespace: argocd
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
+spec:
+  project: platform
+  source:
+    repoURL: https://git.example.com/infrastructure/kubernetes.git
+    targetRevision: main
+    path: platform/cnpg-barman-cloud
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: cnpg-system
+  syncPolicy:
+    automated:
+      selfHeal: true
+      prune: false
+    syncOptions:
+      - ServerSideApply=true

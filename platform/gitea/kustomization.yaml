@@ -1,0 +1,13 @@
+# Plain manifests of this component, applied by its Argo CD app
+# (argocd/platform/). Helm values files here are read by the app directly.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - gitea-admin.sealedsecret.yaml
+  - gitea.yaml
+  - storage.yaml
+  - valkey.yaml
+  - gitea-valkey.sealedsecret.yaml
+  - backup.yaml
+  - r2-backups.sealedsecret.yaml
+  - db-backup-r2.yaml

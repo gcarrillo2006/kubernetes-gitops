@@ -1,0 +1,20 @@
+# CAPI providers, installed by the Cluster API Operator (wave 1).
+# A provider that references a configSecret stays not Ready until that Secret
+# exists (see ../README.md).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - namespaces.yaml
+  - core.yaml
+  - kubeadm.yaml
+  - proxmox.yaml
+  - registry-pull.sealedsecret.yaml   # pull secret for the patched CAPMOX image
+  - talos.yaml      # Talos bootstrap + control plane (proxmox-talos class)
+  - vcluster.yaml   # CAPVC: virtual clusters (provider: vcluster)
+  # Enable when credentials are provided:
+  # - gcp.yaml     # GKE for larger tenants
+  # - aws.yaml
+  # - azure.yaml
+  # Enable once the Baremetal Operator and Ironic are installed: CAPM3 needs
+  # the BareMetalHost CRD.
+  # - metal3.yaml

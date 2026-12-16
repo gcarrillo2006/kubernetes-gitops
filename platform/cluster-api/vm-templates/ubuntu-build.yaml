@@ -1,0 +1,159 @@
+# Builds one Kubernetes VM template on Proxmox with image-builder, then tags it
+# for the proxmox-kubeadm ClusterClass. Run it from Argo CD (README.md)
+# for each Kubernetes version (see README.md):
+#
+#   Argo CD UI: app vm-templates -> CronJob ubuntu-build -> Create Job
+#   CLI: argocd app actions run vm-templates create-job --kind CronJob --resource-name ubuntu-build
+#
+# Edit the four version values below first. The result is a template named
+# <OS_TAG>-kube-<version> (ubuntu-2604-kube-v1.35.12), tagged "capi" + "<version>" + "<OS_TAG>", in
+# the Proxmox pool "templates".
+#
+# Suspended CronJob with an impossible schedule (31 February): it never runs
+# on its own and exists only as the template for manual runs.
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  namespace: image-builder
+  name: ubuntu-build
+spec:
+  schedule: 0 0 31 2 *
+  suspend: true
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      activeDeadlineSeconds: 7200
+      ttlSecondsAfterFinished: 604800
+      template:
+        metadata:
+          labels:
+            app: image-builder
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          hostNetwork: true
+          dnsPolicy: ClusterFirstWithHostNet
+          affinity:
+            nodeAffinity:
+              requiredDuringSchedulingIgnoredDuringExecution:
+                nodeSelectorTerms:
+                - matchExpressions:
+                  - key: node-role.kubernetes.io/control-plane
+                    operator: DoesNotExist
+          initContainers:
+          - name: build
+            image: registry.k8s.io/scl-image-builder/cluster-node-image-builder-amd64:v0.1.55
+            command:
+            - bash
+            - "-c"
+            args:
+            - |
+              set -euo pipefail
+              export PACKER_FLAGS="--var kubernetes_semver=${K8S_SEMVER} --var kubernetes_series=${K8S_SERIES} \
+                --var kubernetes_deb_version=${K8S_DEB} --var kubernetes_rpm_version=${K8S_SEMVER#v} \
+                --var disk_format=${DISK_FORMAT} --var pool=${PROXMOX_POOL} \
+                --var memory=${BUILD_VM_MEMORY_MIB}"
+              # image-builder <= v0.1.55 has no "pool" setting for Proxmox (added
+              # upstream in d1755af, 2026-12-10, not yet released). Without it the
+              # build VM lands outside the templates pool, where image-builder@pve
+              # has no rights. Add it unless the template already has it.
+              python3 - <<'PY'
+              import json
+              f = "packer/proxmox/packer.json.tmpl"
+              t = json.load(open(f))
+              b = next(x for x in t["builders"] if x.get("type") == "proxmox-iso")
+              if "pool" not in b:
+                  b["pool"] = "{{user `pool`}}"
+                  t["variables"].setdefault("pool", "")
+                  json.dump(t, open(f, "w"), indent=2)
+                  print("patched packer.json.tmpl: pool support")
+              PY
+              make deps-proxmox
+              make "build-proxmox-${OS_TAG}"
+            env: &1
+            - name: K8S_SEMVER
+              value: v1.35.12
+            - name: K8S_SERIES
+              value: v1.35
+            - name: K8S_DEB
+              value: 1.35.12-1.1
+            - name: OS_TAG
+              value: ubuntu-2604
+            - name: PROXMOX_URL
+              value: https://pve.example.com:8006/api2/json
+            - name: PROXMOX_NODE
+              value: pve
+            - name: PROXMOX_BRIDGE
+              value: vmbr0
+            - name: PROXMOX_VLAN
+              value: '50'
+            - name: PROXMOX_ISO_POOL
+              value: local
+            - name: PROXMOX_STORAGE_POOL
+              value: local-lvm
+            - name: DISK_FORMAT
+              value: raw
+            - name: PROXMOX_POOL
+              value: templates
+            - name: BUILD_VM_MEMORY_MIB
+              value: '4096'
+            - name: PROXMOX_USERNAME
+              valueFrom:
+                secretKeyRef:
+                  name: image-builder-proxmox
+                  key: username
+            - name: PROXMOX_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: image-builder-proxmox
+                  key: token
+            resources:
+              requests:
+                cpu: 500m
+                memory: 1Gi
+              limits:
+                memory: 4Gi
+          containers:
+          - name: tag
+            image: python:3.15-slim-trixie
+            command:
+            - python3
+            - "-I"
+            - "-c"
+            args:
+            - |
+              import json, os, ssl, sys, urllib.request, urllib.parse
+              url, node = os.environ["PROXMOX_URL"].rstrip("/"), os.environ["PROXMOX_NODE"]
+              ver, os_tag = os.environ["K8S_SEMVER"], os.environ["OS_TAG"]
+              auth = f"PVEAPIToken={os.environ['PROXMOX_USERNAME']}={os.environ['PROXMOX_TOKEN']}"
+              def call(method, path, data=None):
+                  body = urllib.parse.urlencode(data).encode() if data else None
+                  req = urllib.request.Request(url + path, data=body, method=method, headers={"Authorization": auth})
+                  with urllib.request.urlopen(req, context=ssl.create_default_context()) as r:
+                      return json.load(r)["data"]
+              name = f"{os_tag}-kube-{ver}"
+              vms = call("GET", "/cluster/resources?type=vm")
+              mine = [v for v in vms if v.get("template") and v.get("name") == name]
+              if len(mine) != 1:
+                  sys.exit(f"expected exactly one template named {name}, found {len(mine)}")
+              vmid = mine[0]["vmid"]
+              clash = [v for v in vms if v.get("template") and v["vmid"] != vmid
+                       and {"capi", ver} <= set((v.get("tags") or "").split(";"))]
+              if clash:
+                  sys.exit(f"templates {[v['vmid'] for v in clash]} already carry tags capi+{ver}; "
+                           "remove the 'capi' tag from the old one first (the ClusterClass needs a unique match)")
+              call("PUT", f"/nodes/{node}/qemu/{vmid}/config", {"tags": f"capi;{ver};{os_tag}"})
+              if mine[0].get("pool") != "templates":
+                  call("PUT", "/pools", {"poolid": "templates", "vms": str(vmid)})
+              print(f"template {vmid} {name}: tagged capi;{ver};{os_tag}, in pool templates")
+            env: *1
+            resources:
+              requests:
+                cpu: 10m
+                memory: 32Mi
+              limits:
+                memory: 128Mi

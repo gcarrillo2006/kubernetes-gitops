@@ -1,0 +1,22 @@
+# Wave 1: admission rules that keep clients apart (before any client syncs, wave 4+).
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: tenant-guardrails
+  namespace: argocd
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
+spec:
+  project: platform
+  source:
+    repoURL: https://git.example.com/infrastructure/kubernetes.git
+    targetRevision: main
+    path: platform/tenant-guardrails
+  destination:
+    server: https://kubernetes.default.svc
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - ServerSideApply=true

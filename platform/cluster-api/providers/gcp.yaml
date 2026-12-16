@@ -1,0 +1,14 @@
+# CAPG: provider "gcp" (VMs) and "gke".
+# Secret capg-variables (not in Git) holds GCP_B64ENCODED_CREDENTIALS plus
+# EXP_CAPG_GKE=true and EXP_MACHINE_POOL=true: both gates default to false
+# in CAPG v1.13.1, and GKE node pools are MachinePools.
+apiVersion: operator.cluster.x-k8s.io/v1alpha2
+kind: InfrastructureProvider
+metadata:
+  name: gcp
+  namespace: capg-system
+spec:
+  # renovate: datasource=docker depName=kubernetes-sigs/cluster-api-provider-gcp packageName=registry.k8s.io/cluster-api-gcp/cluster-api-gcp-controller
+  version: v1.13.1
+  configSecret:
+    name: capg-variables

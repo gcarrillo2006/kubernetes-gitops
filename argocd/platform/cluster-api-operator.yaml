@@ -1,0 +1,31 @@
+# Wave 1: Cluster API Operator. Installs CAPI providers from the CRs in
+# platform/cluster-api/providers (wave 2), replacing `clusterctl init`.
+# Needs cert-manager (already installed) for its webhook certificate.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: cluster-api-operator
+  namespace: argocd
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
+spec:
+  project: platform
+  source:
+    repoURL: https://kubernetes-sigs.github.io/cluster-api-operator
+    chart: cluster-api-operator
+    targetRevision: 0.30.1
+    helm:
+      valuesObject:
+        # Providers come from Git (wave 2), not from chart values, so no Helm hooks.
+        enableHelmHook: false
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: capi-operator-system
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true
+      # The provider CRDs exceed the 256 KiB last-applied annotation limit.
+      - ServerSideApply=true

@@ -1,0 +1,130 @@
+# Everything around the Gitea Helm release (gitea-values.yaml): namespace,
+# database, certificate and Gateway. Same exposure model as platform/argocd:
+# external-dns creates a DNS-only Cloudflare record pointing at this Gateway's
+# private, BGP-advertised LAN VIP, so git.example.com is not reachable from
+# the internet.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: gitea
+---
+# CloudNativePG writes Secret gitea-db-app (user gitea, database gitea).
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: gitea-db
+  namespace: gitea
+spec:
+  # Two instances on different nodes: a node drain switches the primary to the
+  # other node instead of being blocked by the gitea-db-primary PDB.
+  instances: 2
+  # WAL archiving to R2 (ObjectStore "r2", see the backup-r2 file next to this one).
+  plugins:
+    - name: barman-cloud.cloudnative-pg.io
+      isWALArchiver: true
+      parameters:
+        barmanObjectName: r2
+  imageName: ghcr.io/cloudnative-pg/postgresql:18.7-standard-trixie
+  affinity:
+    enablePodAntiAffinity: true
+    podAntiAffinityType: required
+    topologyKey: kubernetes.io/hostname
+    # Prefer non-GPU nodes (TopoLVM nodes: agent-01, agent-02, gpu-01, gpu-02).
+    nodeAffinity:
+      preferredDuringSchedulingIgnoredDuringExecution:
+        - weight: 100
+          preference:
+            matchExpressions:
+              - key: nvidia.com/gpu.present
+                operator: NotIn
+                values: ["true"]
+  storage:
+    storageClass: topolvm-provisioner
+    size: 5Gi
+  bootstrap:
+    initdb:
+      database: gitea
+      owner: gitea
+  resources:
+    requests: { cpu: 50m, memory: 256Mi }
+    limits: { memory: 512Mi }
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: gitea-tls
+  namespace: gitea
+spec:
+  secretName: gitea-tls
+  dnsNames:
+    - git.example.com
+  issuerRef:
+    name: letsencrypt-cloudflare
+    kind: ClusterIssuer
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: gitea-gateway
+  namespace: gitea
+spec:
+  gatewayClassName: cilium
+  infrastructure:
+    labels:
+      # Matches the CiliumBGPAdvertisement selector in platform/cilium/cilium.yaml.
+      cilium.io/ingress: "true"
+  listeners:
+    - name: https
+      protocol: HTTPS
+      port: 443
+      hostname: git.example.com
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - name: gitea-tls
+      allowedRoutes:
+        kinds:
+          - kind: HTTPRoute
+    - name: http
+      protocol: HTTP
+      port: 80
+      hostname: git.example.com
+      allowedRoutes:
+        kinds:
+          - kind: HTTPRoute
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: gitea
+  namespace: gitea
+  annotations:
+    external-dns.alpha.kubernetes.io/cloudflare: "true"
+spec:
+  parentRefs:
+    - name: gitea-gateway
+      sectionName: https
+  hostnames:
+    - git.example.com
+  rules:
+    - backendRefs:
+        - name: gitea-http
+          port: 3000
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: gitea-https-redirect
+  namespace: gitea
+spec:
+  parentRefs:
+    - name: gitea-gateway
+      sectionName: http
+  hostnames:
+    - git.example.com
+  rules:
+    - filters:
+        - type: RequestRedirect
+          requestRedirect:
+            scheme: https
+            statusCode: 301

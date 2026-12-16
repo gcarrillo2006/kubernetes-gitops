@@ -1,0 +1,41 @@
+# Cloudflare DNS-01 issuer for cert-manager.
+#
+# Unlike the existing http01 issuer, DNS-01 doesn't require exposing anything
+# to the internet and supports wildcard certs. Use this issuer for any
+# Certificate / ingress you want issued via Cloudflare instead of HTTP-01.
+#
+# Setup:
+#   1. Create a Cloudflare API token scoped to Zone:DNS:Edit for example.com
+#      (My Profile -> API Tokens -> Create Token -> "Edit zone DNS" template,
+#      restricted to the example.com zone).
+#   2. Do NOT commit the real token to git. Create the secret imperatively:
+#        kubectl create secret generic cloudflare-api-token \
+#          --namespace cert-manager \
+#          --from-literal=api-token='<your-token>'
+#      (skip applying the Secret object below if you do this)
+#
+# The token Secret is in Git encrypted: cloudflare-api-token.sealedsecret.yaml
+# (re-seal after rotating: scripts/seal-secret.sh cert-manager cloudflare-api-token \
+#   platform/cert-manager/cloudflare-api-token.sealedsecret.yaml)
+---
+apiVersion: cert-manager.io/v1
+kind: ClusterIssuer
+metadata:
+  name: letsencrypt-cloudflare
+spec:
+  acme:
+    # Switch to https://acme-v02.api.letsencrypt.org/directory once verified against staging.
+    server: https://acme-v02.api.letsencrypt.org/directory
+    email: admin@example.com
+    profile: tlsserver
+    privateKeySecretRef:
+      name: letsencrypt-cloudflare
+    solvers:
+      - dns01:
+          cloudflare:
+            apiTokenSecretRef:
+              name: cloudflare-api-token
+              key: api-token
+        selector:
+          dnsZones:
+            - "example.com"

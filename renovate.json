@@ -1,0 +1,87 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "config:recommended",
+    ":dependencyDashboard",
+    ":disableRateLimiting"
+  ],
+  "prConcurrentLimit": 8,
+  "branchConcurrentLimit": 8,
+  "labels": [
+    "dependencies"
+  ],
+  "ignorePaths": [
+    "tenants/_examples/**"
+  ],
+  "argocd": {
+    "managerFilePatterns": [
+      "/^argocd/.+\\.ya?ml$/",
+      "/^bootstrap/.+\\.ya?ml$/"
+    ]
+  },
+  "kubernetes": {
+    "managerFilePatterns": [
+      "/^(platform|apps)/.+\\.ya?ml$/"
+    ]
+  },
+  "helm-values": {
+    "managerFilePatterns": [
+      "/(^|/)([\\w.-]+-)?values\\.ya?ml$/"
+    ]
+  },
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "Cluster API provider versions (Cluster API Operator CRs), tracked through each provider's controller image tags, which follow its releases",
+      "managerFilePatterns": [
+        "/^platform/cluster-api/providers/.+\\.ya?ml$/"
+      ],
+      "matchStrings": [
+        "# renovate: datasource=(?<datasource>[\\w-]+) depName=(?<depName>[\\w./-]+)( packageName=(?<packageName>\\S+))?\\n\\s+version: (?<currentValue>\\S+)"
+      ],
+      "versioningTemplate": "semver"
+    }
+  ],
+  "packageRules": [
+    {
+      "description": "Our own images: CI owns these tags",
+      "matchPackageNames": [
+        "registry.example.com/**"
+      ],
+      "enabled": false
+    },
+    {
+      "description": "Core and kubeadm providers must stay on the same Cluster API version",
+      "groupName": "Cluster API core",
+      "separateMinorPatch": true,
+      "matchDepNames": [
+        "kubernetes-sigs/cluster-api"
+      ]
+    },
+    {
+      "description": "Cluster API minor upgrades must stay within the contract the infrastructure providers support (check the provider compatibility matrix first)",
+      "matchUpdateTypes": [
+        "minor"
+      ],
+      "dependencyDashboardApproval": true,
+      "matchDepNames": [
+        "kubernetes-sigs/cluster-api"
+      ]
+    },
+    {
+      "description": "Major updates wait for approval in the Dependency Dashboard",
+      "matchUpdateTypes": [
+        "major"
+      ],
+      "dependencyDashboardApproval": true
+    },
+    {
+      "description": "GPU serving images are large and tied to driver/CUDA versions",
+      "matchFileNames": [
+        "apps/llm-serving/**",
+        "platform/gpu-operator/**"
+      ],
+      "dependencyDashboardApproval": true
+    }
+  ]
+}

@@ -1,0 +1,64 @@
+# Velero (Argo CD app "velero"): daily backups of every namespace to Cloudflare R2.
+# Objects go in as Velero tarballs; volume data through Kopia (node-agent), minus
+# the volumes skipped in volume-policy.yaml. Restore steps: README.md.
+upgradeCRDs: false        # Argo CD applies the chart's CRDs itself
+
+initContainers:
+  - name: velero-plugin-for-aws
+    # renovate: datasource=docker depName=velero/velero-plugin-for-aws
+    image: velero/velero-plugin-for-aws:v1.14.5
+    imagePullPolicy: IfNotPresent
+    volumeMounts:
+      - mountPath: /target
+        name: plugins
+
+credentials:
+  useSecret: true
+  existingSecret: velero-r2          # sealed: velero-r2.sealedsecret.yaml
+
+snapshotsEnabled: false              # no CSI snapshots here; Kopia copies the files
+deployNodeAgent: true
+
+configuration:
+  uploaderType: kopia
+  defaultVolumesToFsBackup: true
+  backupStorageLocation:
+    - name: r2
+      default: true
+      provider: aws
+      bucket: disaster-recovery
+      prefix: homelab
+      config:
+        region: auto
+        s3ForcePathStyle: "true"
+        s3Url: https://your-r2-account-id.us.r2.cloudflarestorage.com   # the bucket is in the US jurisdiction
+        checksumAlgorithm: ""        # R2 rejects the AWS SDK's default checksums
+  volumeSnapshotLocation: []
+
+resources:
+  requests: { cpu: 100m, memory: 256Mi }
+  limits: { memory: 1Gi }
+
+nodeAgent:
+  resources:
+    requests: { cpu: 100m, memory: 256Mi }
+    limits: { memory: 2Gi }
+  tolerations:
+    - operator: Exists               # volumes live on every node, control planes included
+
+metrics:
+  enabled: true
+  serviceMonitor:
+    enabled: true
+
+schedules:
+  daily:
+    schedule: "30 2 * * *"
+    useOwnerReferencesInBackup: false
+    template:
+      ttl: 720h                      # keep 30 days
+      storageLocation: r2
+      defaultVolumesToFsBackup: true
+      resourcePolicy:
+        kind: configmap
+        name: velero-volume-policy

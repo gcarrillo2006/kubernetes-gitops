@@ -1,0 +1,25 @@
+# Wave 2: which CAPI providers run, and at which version.
+# Upgrading a provider = changing spec.version in platform/cluster-api/providers.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: capi-providers
+  namespace: argocd
+  annotations:
+    argocd.argoproj.io/sync-wave: "2"
+spec:
+  project: platform
+  source:
+    repoURL: https://git.example.com/infrastructure/kubernetes.git
+    targetRevision: main
+    path: platform/cluster-api/providers
+  destination:
+    server: https://kubernetes.default.svc
+  syncPolicy:
+    automated:
+      # Removing a provider from Git must not uninstall it (and orphan every
+      # cluster it manages) by accident. Prune by hand in the UI.
+      prune: false
+      selfHeal: true
+    syncOptions:
+      - ServerSideApply=true

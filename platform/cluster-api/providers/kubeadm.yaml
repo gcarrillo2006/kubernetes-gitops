@@ -1,0 +1,29 @@
+# Used by the self-managed providers (gcp, baremetal).
+apiVersion: operator.cluster.x-k8s.io/v1alpha2
+kind: BootstrapProvider
+metadata:
+  name: kubeadm
+  namespace: capi-kubeadm-bootstrap-system
+spec:
+  # renovate: datasource=docker depName=kubernetes-sigs/cluster-api packageName=registry.k8s.io/cluster-api/cluster-api-controller
+  version: v1.14.5
+---
+apiVersion: operator.cluster.x-k8s.io/v1alpha2
+kind: ControlPlaneProvider
+metadata:
+  name: kubeadm
+  namespace: capi-kubeadm-control-plane-system
+spec:
+  # renovate: datasource=docker depName=kubernetes-sigs/cluster-api packageName=registry.k8s.io/cluster-api/cluster-api-controller
+  version: v1.14.5
+  manager:
+    # ClusterTopology on (KubeadmControlPlaneTemplate in ClusterClasses). Others as shipped.
+    # Every gate is listed: setting featureGates replaces the --feature-gates flag.
+    featureGates:
+      MachinePool: true
+      ClusterTopology: true
+      KubeadmBootstrapFormatIgnition: false
+      PriorityQueue: true
+      ReconcilerRateLimiting: true
+      InPlaceUpdates: false
+      MachineTaintPropagation: false

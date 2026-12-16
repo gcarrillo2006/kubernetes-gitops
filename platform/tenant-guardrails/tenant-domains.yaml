@@ -1,0 +1,18 @@
+# The domains each client may use - the single place to change them.
+#
+#   baseDomain   default for every client: <client>.<baseDomain>
+#   <client>     comma-separated domains for that client (replaces the default);
+#                names under each domain are allowed too
+#
+# Read by the Ingress host policy (ingress-hosts.yaml) now, and later by the
+# operator (API hostnames), DNS and certificates, and the portal.
+#
+# Before adding a custom domain: make sure the client owns it (a DNS TXT record),
+# and that no other client already has it or a parent/child of it.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: tenant-domains
+  namespace: tenant-guardrails
+data:
+  baseDomain: example.com

@@ -1,0 +1,44 @@
+# Wave 5: client workloads, deployed INTO the client's own cluster.
+#   tenants/<client>/apps/<app>/  ->  Application "<client>-<app>",
+#   project tenant-<client>, cluster "tenant-<client>", namespace <app>.
+# The cluster must be registered first (tenants/<client>/argocd/).
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: tenant-apps
+  namespace: argocd
+  annotations:
+    argocd.argoproj.io/sync-wave: "5"
+spec:
+  goTemplate: true
+  goTemplateOptions: ["missingkey=error"]
+  syncPolicy:
+    preserveResourcesOnDeletion: true
+  generators:
+    - git:
+        repoURL: https://git.example.com/infrastructure/kubernetes.git
+        revision: main
+        directories:
+          - path: tenants/*/apps/*
+          - path: tenants/_*/apps/*
+            exclude: true
+  template:
+    metadata:
+      name: '{{ index .path.segments 1 }}-{{ .path.basename }}'
+      labels:
+        platform.example.com/tenant: '{{ index .path.segments 1 }}'
+    spec:
+      project: 'tenant-{{ index .path.segments 1 }}'
+      source:
+        repoURL: https://git.example.com/infrastructure/kubernetes.git
+        targetRevision: main
+        path: '{{ .path.path }}'
+      destination:
+        name: 'tenant-{{ index .path.segments 1 }}'
+        namespace: '{{ .path.basename }}'
+      syncPolicy:
+        automated:
+          prune: true
+          selfHeal: true
+        syncOptions:
+          - CreateNamespace=true

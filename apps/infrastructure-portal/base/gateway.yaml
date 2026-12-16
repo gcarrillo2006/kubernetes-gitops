@@ -1,0 +1,34 @@
+# Public entrypoint via the Kubernetes Gateway API, on the cluster's Cilium
+# GatewayClass. Other public apps add their own listeners here (one HTTPS +
+# one HTTP listener per hostname) or run their own Gateway.
+#
+# TLS: no `cert-manager.io/cluster-issuer` annotation on purpose (cert-manager's
+# gateway-shim is disabled on this cluster); `portal-tls` comes from the
+# standalone Certificate in routes.yaml.
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: public-web
+  namespace: infrastructure-portal
+spec:
+  gatewayClassName: cilium
+  infrastructure:
+    labels:
+      # Matches the Service selector in the CiliumBGPAdvertisement in
+      # platform/cilium/cilium.yaml, so the LoadBalancer IP Cilium allocates for
+      # this Gateway (from cilium-ip-pool) gets advertised over BGP.
+      cilium.io/ingress: "true"
+  listeners:
+    - name: portal-https
+      protocol: HTTPS
+      port: 443
+      hostname: infrastructure.example.com
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - kind: Secret
+            name: portal-tls
+    - name: portal-http
+      protocol: HTTP
+      port: 80
+      hostname: infrastructure.example.com

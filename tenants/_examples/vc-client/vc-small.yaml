@@ -1,0 +1,17 @@
+# Example client folder: copy tenants/_examples/vc-client/ to tenants/<client>/.
+# 1. This TenantCluster gives the client a vcluster (synced by the "tenants"
+#    ApplicationSet into namespace tenant-<client>).
+# 2. Once it is Ready: scripts/seal-tenant-cluster.sh <client> vc-small
+#    writes argocd/cluster.sealedsecret.yaml (registers it in Argo CD).
+# 3. argocd/appproject.yaml limits the client's apps to that cluster.
+# 4. Each apps/<app>/ folder becomes an Argo CD Application deploying into the
+#    client's cluster, namespace <app>.
+apiVersion: platform.example.com/v1alpha1
+kind: TenantCluster
+metadata:
+  name: vc-small
+spec:
+  provider: vcluster
+  kubernetesVersion: v1.35.12
+  vcluster:
+    size: small

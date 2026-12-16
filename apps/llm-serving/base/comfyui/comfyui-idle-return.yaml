@@ -1,0 +1,146 @@
+# Gives a GPU back to vLLM when ComfyUI has been idle, so nobody has to
+# remember to run `./switch-gpu.sh llm` after rendering.
+#
+# Every 5 minutes, for each GPU whose ComfyUI deployment is scaled up:
+#   - nothing running or queued in ComfyUI, and
+#   - the last finished job (or the pod start, if no job ran) is older than
+#     IDLE_MINUTES
+# -> scale ComfyUI to 0 and its vLLM deployment back to 1. The vLLM pod waits
+# in Pending until the GPU is released, so no extra ordering is needed.
+# If ComfyUI is not answering yet (still starting / installing) it is left alone.
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: comfyui-idle-return
+  namespace: llm-serving
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: comfyui-idle-return
+  namespace: llm-serving
+rules:
+- apiGroups: ["apps"]
+  resources: ["deployments"]
+  verbs: ["get"]
+  resourceNames: [comfyui-3090, comfyui-3080ti, vllm-architect-3090, vllm-architect-3080ti]
+- apiGroups: ["apps"]
+  resources: ["deployments/scale"]
+  verbs: ["get", "patch"]
+  resourceNames: [comfyui-3090, comfyui-3080ti, vllm-architect-3090, vllm-architect-3080ti]
+- apiGroups: [""]
+  resources: ["pods"]
+  verbs: ["list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: comfyui-idle-return
+  namespace: llm-serving
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: comfyui-idle-return
+subjects:
+- kind: ServiceAccount
+  name: comfyui-idle-return
+  namespace: llm-serving
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: comfyui-idle-return
+  namespace: llm-serving
+data:
+  idle_return.py: |
+    import json, os, ssl, time, urllib.request
+    from datetime import datetime
+
+    NS = "llm-serving"
+    IDLE = int(os.environ.get("IDLE_MINUTES", "30")) * 60
+    PAIRS = [("comfyui-3080ti", "vllm-architect-3080ti", "rtx3080ti"),
+             ("comfyui-3090", "vllm-architect-3090", "rtx3090")]
+    SA = "/var/run/secrets/kubernetes.io/serviceaccount"
+    API = "https://kubernetes.default.svc"
+    TOKEN = open(f"{SA}/token").read()
+    CTX = ssl.create_default_context(cafile=f"{SA}/ca.crt")
+
+    def k8s(path, method="GET", body=None):
+        req = urllib.request.Request(API + path, method=method,
+                                     data=json.dumps(body).encode() if body else None)
+        req.add_header("Authorization", f"Bearer {TOKEN}")
+        if body:
+            req.add_header("Content-Type", "application/merge-patch+json")
+        return json.load(urllib.request.urlopen(req, context=CTX, timeout=20))
+
+    def scale(name, n):
+        k8s(f"/apis/apps/v1/namespaces/{NS}/deployments/{name}/scale", "PATCH", {"spec": {"replicas": n}})
+        print(f"  scaled {name} -> {n}")
+
+    def comfy(svc, path):
+        return json.load(urllib.request.urlopen(f"http://{svc}.{NS}.svc:8188{path}", timeout=20))
+
+    now = time.time()
+    for comfy_deploy, vllm_deploy, gpu in PAIRS:
+        if k8s(f"/apis/apps/v1/namespaces/{NS}/deployments/{comfy_deploy}/scale")["spec"].get("replicas", 0) == 0:
+            continue
+        try:
+            q = comfy(comfy_deploy, "/queue")
+            hist = comfy(comfy_deploy, "/history?max_items=50")
+        except Exception as e:
+            print(f"{comfy_deploy}: not answering ({e}); leaving it alone")
+            continue
+        busy = len(q["queue_running"]) + len(q["queue_pending"])
+        last = [m[1]["timestamp"] / 1000 for h in hist.values()
+                for m in h.get("status", {}).get("messages", []) if m[0] in ("execution_success", "execution_error", "execution_interrupted")]
+        pods = k8s(f"/api/v1/namespaces/{NS}/pods?labelSelector=app%3Dcomfyui,gpu%3D{gpu}")["items"]
+        started = [datetime.fromisoformat(p["status"]["startTime"].replace("Z", "+00:00")).timestamp()
+                   for p in pods if p["status"].get("startTime")]
+        since = now - max(last + started + [0])
+        print(f"{comfy_deploy}: busy={busy} idle={int(since // 60)}m (limit {IDLE // 60}m)")
+        if busy == 0 and since >= IDLE:
+            print(f"{comfy_deploy}: idle -> handing {gpu} back to {vllm_deploy}")
+            scale(comfy_deploy, 0)
+            scale(vllm_deploy, 1)
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: comfyui-idle-return
+  namespace: llm-serving
+spec:
+  schedule: "*/5 * * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      activeDeadlineSeconds: 240
+      template:
+        spec:
+          restartPolicy: Never
+          serviceAccountName: comfyui-idle-return
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65534
+            seccompProfile: { type: RuntimeDefault }
+          containers:
+          - name: idle-return
+            image: python:3.12.8-slim
+            command: ["python", "/script/idle_return.py"]
+            env:
+            - { name: IDLE_MINUTES, value: "30" }
+            securityContext:
+              allowPrivilegeEscalation: false
+              readOnlyRootFilesystem: true
+              capabilities: { drop: ["ALL"] }
+            resources:
+              requests: { cpu: 10m, memory: 32Mi }
+              limits: { cpu: 200m, memory: 128Mi }
+            volumeMounts:
+            - { name: script, mountPath: /script }
+          volumes:
+          - name: script
+            configMap: { name: comfyui-idle-return }

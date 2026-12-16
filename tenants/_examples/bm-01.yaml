@@ -1,0 +1,14 @@
+apiVersion: platform.example.com/v1alpha1
+kind: TenantCluster
+metadata:
+  name: bm-01
+spec:
+  provider: baremetal
+  kubernetesVersion: v1.35.11
+  podCIDR: 172.20.0.0/16     # must not overlap the management cluster (172.16.0.0/16)
+  serviceCIDR: 10.100.0.0/20 # management cluster uses 10.96.0.0/20
+  workers:
+    - name: general
+      replicas: 1
+  variables:
+    controlPlaneEndpoint: 10.10.1.200

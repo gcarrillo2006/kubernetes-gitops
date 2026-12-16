@@ -1,0 +1,169 @@
+# Loki - the log store behind Grafana's "Logs" / Explore views.
+#
+# Deployed into the `monitoring` namespace rather than its own, for two
+# reasons: it sits next to Grafana and Prometheus, and `monitoring` is one of
+# the namespaces excluded from the disallow-host-path Kyverno ValidatingPolicy
+# - which the Alloy DaemonSet alongside this (platform/logging/alloy-values.yaml)
+# needs, since reading pod logs means mounting /var/log/pods from the host.
+#
+# Install:
+#   helm repo add grafana https://grafana.github.io/helm-charts
+#   helm repo update
+#   helm upgrade --install loki grafana/loki \
+#     --namespace monitoring \
+#     --version 7.7.0 \
+#     --values platform/logging/loki-values.yaml \
+#     --wait --timeout 15m
+#
+# ---------------------------------------------------------------------------
+# STORAGE: filesystem on NFS - read this before changing anything
+#
+# This runs Loki in SingleBinary mode with the `filesystem` object store on an
+# RWX PVC from the `nfs` StorageClass (10.10.1.10:/srv/nfs). That was a
+# deliberate choice over topolvm: a topolvm volume is local to one node, which
+# would pin Loki there the way Grafana and the registry are already pinned.
+#
+# The tradeoff, stated plainly: Loki's own documentation advises against
+# POSIX-shared filesystems for the filesystem store, because the TSDB index
+# and WAL rely on file locking and rename semantics that NFS implements
+# loosely. With ONE replica (as configured below) there is a single writer and
+# no lock contention, so this is sound. It stops being sound the moment
+# singleBinary.replicas goes above 1 - two writers against one NFS directory
+# will corrupt the index. Do not scale this up. To scale out, move to the
+# object-store mode (MinIO or S3) instead, which is what Loki expects.
+#
+# If index corruption ever does appear, the two ways out are: switch
+# persistence.storageClass to topolvm-hdd (accepting the node pin), or stand
+# up MinIO and switch loki.storage.type to s3.
+# ---------------------------------------------------------------------------
+
+deploymentMode: SingleBinary
+
+loki:
+  # Single-tenant. With auth_enabled: true Loki expects an X-Scope-OrgID header
+  # on every read and write, which would have to be threaded through both
+  # Grafana and every Alloy instance for no benefit on a single-tenant cluster.
+  auth_enabled: false
+
+  commonConfig:
+    # Chart default is 3, which is for the scalable mode. One binary, one copy.
+    replication_factor: 1
+
+  storage:
+    type: filesystem
+
+  # The chart ships no schemaConfig and fails without one. v13 + TSDB is the
+  # current recommended pairing; `from` is a start date, not a version - it
+  # must stay in the past and must never be edited once data exists behind it,
+  # or Loki will look for old chunks under the wrong schema.
+  schemaConfig:
+    configs:
+      - from: "2024-04-01"
+        store: tsdb
+        object_store: filesystem
+        schema: v13
+        index:
+          prefix: loki_index_
+          period: 24h
+
+  limits_config:
+    retention_period: 720h # 30 days
+    # Alloy adds labels per pod/namespace/container; these caps stop a noisy
+    # or badly-labelled stream from blowing up the index.
+    max_label_names_per_series: 20
+    reject_old_samples: true
+    reject_old_samples_max_age: 168h
+    # etcd hosts push over the network and can burst on restart.
+    ingestion_rate_mb: 8
+    ingestion_burst_size_mb: 16
+
+  compactor:
+    # Retention is only actually enforced when the compactor is told to do it -
+    # retention_period above is ignored without this.
+    retention_enabled: true
+    delete_request_store: filesystem
+
+  # Chart defaults already satisfy the cluster's Kyverno policies
+  # (runAsNonRoot, readOnlyRootFilesystem, drop ALL, no privilege escalation).
+  # seccompProfile is the one they omit, and restrict-seccomp checks for it.
+  podSecurityContext:
+    fsGroup: 10001
+    fsGroupChangePolicy: OnRootMismatch
+    runAsGroup: 10001
+    runAsNonRoot: true
+    runAsUser: 10001
+    seccompProfile:
+      type: RuntimeDefault
+
+singleBinary:
+  # Exactly one. See the storage note at the top - this is load-bearing, not a
+  # resource decision.
+  replicas: 1
+
+  persistence:
+    enabled: true
+    storageClass: nfs
+    size: 50Gi
+    accessModes:
+      - ReadWriteOnce
+    # Chart default is true, which deletes the PVC when the StatefulSet goes
+    # away. The `nfs` StorageClass is Retain so the data on the server would
+    # survive, but the PVC->PV binding would not, and recovering it is manual.
+    enableStatefulSetAutoDeletePVC: false
+
+  resources:
+    requests:
+      cpu: 100m
+      memory: 512Mi
+    limits:
+      memory: 2Gi
+
+# The scalable-mode components must be explicitly zeroed in SingleBinary mode,
+# otherwise the chart renders their StatefulSets alongside the single binary.
+write:
+  replicas: 0
+read:
+  replicas: 0
+backend:
+  replicas: 0
+
+# memcached for chunks and query results. Real wins at scale; at this cluster's
+# log volume they are two more Deployments to run and watch for nothing.
+chunksCache:
+  enabled: false
+resultsCache:
+  enabled: false
+
+# The chart's nginx gateway fronts the read/write paths in scalable mode. With
+# a single binary the `loki` Service already serves both, so the gateway is a
+# hop that adds nothing. Grafana and Alloy address the Service directly.
+gateway:
+  enabled: false
+
+# Synthetic log generator used to measure Loki's own ingestion lag. Useful on a
+# large install, a DaemonSet of noise on this one.
+lokiCanary:
+  enabled: false
+
+test:
+  enabled: false
+
+# No bundled object store - see the storage note.
+minio:
+  enabled: false
+
+monitoring:
+  serviceMonitor:
+    # Prometheus runs with serviceMonitorSelectorNilUsesHelmValues: false, so
+    # this is discovered with no release label needed.
+    enabled: true
+    interval: 60s
+  # Loki's own Grafana dashboards, picked up by the Grafana sidecar
+  # (searchNamespace: ALL in kube-prometheus-stack-values.yaml).
+  dashboards:
+    enabled: true
+  # Recording/alerting rules for Loki itself. Left off: they are tuned for a
+  # multi-component scalable deployment and several alerts reference jobs that
+  # do not exist in SingleBinary mode, so they would fire permanently.
+  rules:
+    enabled: false

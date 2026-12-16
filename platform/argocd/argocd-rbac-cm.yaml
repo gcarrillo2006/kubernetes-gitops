@@ -1,0 +1,16 @@
+# Patch on the upstream argocd-rbac-cm (install.yaml): only the keys listed here are ours.
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: argocd-rbac-cm
+  labels:
+    app.kubernetes.io/name: argocd-rbac-cm
+    app.kubernetes.io/part-of: argocd
+data:
+  # Authelia group "admins" -> Argo CD admin. Anyone else who can log in via
+  # Authelia gets no permissions.
+  policy.default: ""
+  policy.csv: |
+    g, admins, role:admin
+  scopes: "[groups]"

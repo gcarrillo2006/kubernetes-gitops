@@ -1,0 +1,13 @@
+apiVersion: platform.example.com/v1alpha1
+kind: TenantCluster
+metadata:
+  name: gke-dev
+spec:
+  provider: gke
+  gke:
+    project: my-gcp-project
+    region: europe-west1
+  workers:
+    - name: general
+      replicas: 1   # per zone
+      machineType: e2-standard-4

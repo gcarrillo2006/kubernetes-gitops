@@ -1,0 +1,25 @@
+# Wave 2: public Gateway for client clusters' Kubernetes APIs (port 6443)
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: tenant-api
+  namespace: argocd
+  annotations:
+    argocd.argoproj.io/sync-wave: "2"
+spec:
+  project: platform
+  source:
+    repoURL: https://git.example.com/infrastructure/kubernetes.git
+    targetRevision: main
+    path: platform/tenant-api
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: tenant-api
+  # selfHeal reverts changes made outside Git. No prune: removing a manifest
+  # from Git leaves the object running until it is deleted on purpose.
+  syncPolicy:
+    automated:
+      selfHeal: true
+      prune: false
+    syncOptions:
+      - ServerSideApply=true

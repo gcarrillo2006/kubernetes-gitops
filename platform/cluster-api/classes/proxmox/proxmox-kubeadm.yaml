@@ -1,0 +1,484 @@
+# proxmox-kubeadm: kubeadm control plane + workers on Proxmox VMs (CAPMOX).
+#
+# Used by TenantClusters with spec.proxmox.bootstrap: kubeadm. The default
+# Proxmox class is proxmox-talos; this one needs an Ubuntu template, whose
+# build needs DHCP on the build VLAN (see ../../vm-templates/README.md).
+#
+# Per cluster (cluster-provisioner sets the first two from spec.proxmox):
+#   controlPlaneEndpoint  the API VIP (kube-vip, ARP), 10.10.0.10-49
+#   nodeAddresses         node IPs from 10.10.0.50-249, e.g. ["10.10.0.50-10.10.0.54"]
+#   controlPlaneMachine / workerMachine   sizes (defaults: 2 cores, 4 GiB, 40 GiB)
+#   sshAuthorizedKeys     optional break-glass keys for the "root" user
+# Per site: the "site" variable; its default is the homelab (VLAN 60), so
+# clusters never set it.
+#
+# VM image: cloned from a Proxmox template carrying the tags in
+# site.templateTags plus the Kubernetes version (e.g. "capi" + "v1.35.11"),
+# built by image-builder (platform/cluster-api/vm-templates/ubuntu-build-job.yaml). A version
+# upgrade = build a template with the new tag, then bump spec.kubernetesVersion.
+apiVersion: cluster.x-k8s.io/v1beta2
+kind: ClusterClass
+metadata:
+  name: proxmox-kubeadm
+  namespace: capi-classes
+spec:
+  infrastructure:
+    templateRef:
+      apiVersion: infrastructure.cluster.x-k8s.io/v1alpha2
+      kind: ProxmoxClusterTemplate
+      name: proxmox-kubeadm
+  controlPlane:
+    templateRef:
+      apiVersion: controlplane.cluster.x-k8s.io/v1beta2
+      kind: KubeadmControlPlaneTemplate
+      name: proxmox-kubeadm-control-plane
+    machineInfrastructure:
+      templateRef:
+        apiVersion: infrastructure.cluster.x-k8s.io/v1alpha2
+        kind: ProxmoxMachineTemplate
+        name: proxmox-kubeadm-control-plane
+    naming:
+      template: '{{ .cluster.name }}-cp-{{ .random }}'
+    healthCheck:
+      checks:
+        nodeStartupTimeoutSeconds: 900
+        unhealthyNodeConditions:
+          - { type: Ready, status: Unknown, timeoutSeconds: 300 }
+          - { type: Ready, status: "False", timeoutSeconds: 300 }
+      remediation:
+        triggerIf:
+          unhealthyLessThanOrEqualTo: "100%"
+  workers:
+    machineDeployments:
+      - class: default-worker
+        naming:
+          template: '{{ .cluster.name }}-{{ .machineDeployment.topologyName }}-{{ .random }}'
+        bootstrap:
+          templateRef:
+            apiVersion: bootstrap.cluster.x-k8s.io/v1beta2
+            kind: KubeadmConfigTemplate
+            name: proxmox-kubeadm-worker
+        infrastructure:
+          templateRef:
+            apiVersion: infrastructure.cluster.x-k8s.io/v1alpha2
+            kind: ProxmoxMachineTemplate
+            name: proxmox-kubeadm-worker
+        healthCheck:
+          checks:
+            nodeStartupTimeoutSeconds: 900
+            unhealthyNodeConditions:
+              - { type: Ready, status: Unknown, timeoutSeconds: 300 }
+              - { type: Ready, status: "False", timeoutSeconds: 300 }
+          remediation:
+            triggerIf:
+              unhealthyLessThanOrEqualTo: "40%"
+
+  variables:
+    - name: controlPlaneEndpoint
+      required: true
+      schema:
+        openAPIV3Schema:
+          type: string
+          format: ipv4
+          description: API server VIP (kube-vip). Must be in the site subnet and outside nodeAddresses.
+    - name: nodeAddresses
+      required: true
+      schema:
+        openAPIV3Schema:
+          type: array
+          minItems: 1
+          description: Node IPs for this cluster, as addresses, ranges (a-b) or CIDRs.
+          items:
+            type: string
+            pattern: '^[0-9.]+(-[0-9.]+|/[0-9]+)?$'
+    - name: site
+      required: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          description: >-
+            Proxmox and network settings shared by every cluster. The default is
+            the homelab site: VLAN 60 (10.10.0.0/24) on vmbr0, disks on local-lvm.
+            Per cluster only controlPlaneEndpoint (10.10.0.10-49) and nodeAddresses
+            (10.10.0.50-249) change.
+          required: [sourceNode, storage, bridge, vlan, gateway, prefix, dnsServers]
+          default:
+            sourceNode: pve
+            storage: local-lvm
+            bridge: vmbr0
+            vlan: 60
+            gateway: 10.10.0.1
+            prefix: 24
+            dnsServers: [10.10.0.1, 1.1.1.1]
+            templateTags: [capi]
+            vmIDRange: { start: 2000, end: 2999 }
+            pool: capi
+          properties:
+            sourceNode:
+              type: string
+              description: >-
+                Proxmox node that may run the VMs (the cluster's allowedNodes). The
+                template is found by tags, so machines do not set sourceNode
+                (CAPMOX rejects sourceNode together with templateSelector).
+            storage:
+              type: string
+              description: Proxmox storage for the cloned disks.
+            bridge:
+              type: string
+              default: vmbr0
+            vlan:
+              type: integer
+              minimum: 1
+              maximum: 4094
+              description: Tenant VLAN tag on the bridge.
+            gateway:
+              type: string
+              format: ipv4
+            prefix:
+              type: integer
+              minimum: 8
+              maximum: 30
+            dnsServers:
+              type: array
+              minItems: 1
+              items:
+                type: string
+                format: ipv4
+            diskFormat:
+              type: string
+              enum: [raw, qcow2, vmdk]
+              description: >-
+                Disk format for the clones. Leave unset for block storage such as
+                LVM-thin (local-lvm), which only holds raw disks; qcow2 needs file
+                storage (dir, NFS).
+            templateTags:
+              type: array
+              default: [capi]
+              description: Tags every Kubernetes VM template carries; the version tag is added per machine.
+              items:
+                type: string
+            vmIDRange:
+              type: object
+              description: VMIDs for tenant VMs, kept apart from hand-made VMs.
+              default: { start: 2000, end: 2999 }
+              properties:
+                start: { type: integer, minimum: 100 }
+                end: { type: integer, minimum: 100 }
+            pool:
+              type: string
+              default: capi
+              description: >-
+                Proxmox resource pool for tenant VMs. The capmox token has VM rights
+                only inside this pool (least privilege, see ../../README.md), so it
+                cannot touch any other VM on the host.
+    - name: controlPlaneMachine
+      required: false
+      schema:
+        openAPIV3Schema:
+          type: object
+          default: {}
+          properties:
+            cores: { type: integer, minimum: 2, maximum: 32, default: 2 }
+            memoryMiB: { type: integer, minimum: 2048, maximum: 131072, default: 4096 }
+            diskGiB: { type: integer, minimum: 20, maximum: 1024, default: 40 }
+    - name: workerMachine
+      required: false
+      schema:
+        openAPIV3Schema:
+          type: object
+          default: {}
+          properties:
+            cores: { type: integer, minimum: 1, maximum: 64, default: 2 }
+            memoryMiB: { type: integer, minimum: 1024, maximum: 262144, default: 4096 }
+            diskGiB: { type: integer, minimum: 20, maximum: 2048, default: 40 }
+    - name: sshAuthorizedKeys
+      required: false
+      schema:
+        openAPIV3Schema:
+          type: array
+          default: []
+          items:
+            type: string
+
+  patches:
+    - name: cluster-network
+      description: API VIP, node IPs, gateway and DNS for the ProxmoxCluster.
+      definitions:
+        - selector:
+            apiVersion: infrastructure.cluster.x-k8s.io/v1alpha2
+            kind: ProxmoxClusterTemplate
+            matchResources:
+              infrastructureCluster: true
+          jsonPatches:
+            - op: replace
+              path: /spec/template/spec/controlPlaneEndpoint/host
+              valueFrom:
+                variable: controlPlaneEndpoint
+            - op: replace
+              path: /spec/template/spec/ipv4Config
+              valueFrom:
+                template: |
+                  addresses: {{ .nodeAddresses | toJson }}
+                  prefix: {{ .site.prefix }}
+                  gateway: {{ .site.gateway }}
+            - op: replace
+              path: /spec/template/spec/dnsServers
+              valueFrom:
+                variable: site.dnsServers
+            - op: add
+              path: /spec/template/spec/allowedNodes
+              valueFrom:
+                template: '[{{ .site.sourceNode | toJson }}]'
+
+    - name: control-plane-machine
+      definitions:
+        - selector:
+            apiVersion: infrastructure.cluster.x-k8s.io/v1alpha2
+            kind: ProxmoxMachineTemplate
+            matchResources:
+              controlPlane: true
+          jsonPatches:
+            - op: replace
+              path: /spec/template/spec
+              valueFrom:
+                template: |
+                  storage: {{ .site.storage | toJson }}
+                  {{- if .site.diskFormat }}
+                  format: {{ .site.diskFormat | toJson }}
+                  {{- end }}
+                  full: true
+                  templateSelector:
+                    matchPolicy: uniqueSubset
+                    matchTags: {{ append .site.templateTags .builtin.controlPlane.version | toJson }}
+                  numSockets: 1
+                  numCores: {{ .controlPlaneMachine.cores }}
+                  memoryMiB: {{ .controlPlaneMachine.memoryMiB }}
+                  disks:
+                    bootVolume:
+                      disk: scsi0
+                      sizeGb: {{ .controlPlaneMachine.diskGiB }}
+                  network:
+                    networkDevices:
+                      - name: net0
+                        model: virtio
+                        bridge: {{ .site.bridge | toJson }}
+                        vlan: {{ .site.vlan }}
+                  vmIDRange: {{ .site.vmIDRange | toJson }}
+                  {{- if .site.pool }}
+                  pool: {{ .site.pool | toJson }}
+                  {{- end }}
+                  tags: ["tenant-cluster", {{ printf "cluster-%s" .builtin.cluster.name | toJson }}]
+
+    - name: worker-machine
+      definitions:
+        - selector:
+            apiVersion: infrastructure.cluster.x-k8s.io/v1alpha2
+            kind: ProxmoxMachineTemplate
+            matchResources:
+              machineDeploymentClass:
+                names: [default-worker]
+          jsonPatches:
+            - op: replace
+              path: /spec/template/spec
+              valueFrom:
+                template: |
+                  storage: {{ .site.storage | toJson }}
+                  {{- if .site.diskFormat }}
+                  format: {{ .site.diskFormat | toJson }}
+                  {{- end }}
+                  full: true
+                  templateSelector:
+                    matchPolicy: uniqueSubset
+                    matchTags: {{ append .site.templateTags .builtin.machineDeployment.version | toJson }}
+                  numSockets: 1
+                  numCores: {{ .workerMachine.cores }}
+                  memoryMiB: {{ .workerMachine.memoryMiB }}
+                  disks:
+                    bootVolume:
+                      disk: scsi0
+                      sizeGb: {{ .workerMachine.diskGiB }}
+                  network:
+                    networkDevices:
+                      - name: net0
+                        model: virtio
+                        bridge: {{ .site.bridge | toJson }}
+                        vlan: {{ .site.vlan }}
+                  vmIDRange: {{ .site.vmIDRange | toJson }}
+                  {{- if .site.pool }}
+                  pool: {{ .site.pool | toJson }}
+                  {{- end }}
+                  tags: ["tenant-cluster", {{ printf "cluster-%s" .builtin.cluster.name | toJson }}]
+
+    - name: kube-vip
+      description: Static kube-vip pod on every control-plane node, announcing the API VIP by ARP.
+      definitions:
+        - selector:
+            apiVersion: controlplane.cluster.x-k8s.io/v1beta2
+            kind: KubeadmControlPlaneTemplate
+            matchResources:
+              controlPlane: true
+          jsonPatches:
+            - op: add
+              path: /spec/template/spec/kubeadmConfigSpec/files/-
+              valueFrom:
+                template: |
+                  path: /etc/kubernetes/manifests/kube-vip.yaml
+                  owner: root:root
+                  content: |
+                    apiVersion: v1
+                    kind: Pod
+                    metadata:
+                      name: kube-vip
+                      namespace: kube-system
+                    spec:
+                      hostNetwork: true
+                      hostAliases:
+                        - ip: 127.0.0.1
+                          hostnames: [localhost, kubernetes]
+                      containers:
+                        - name: kube-vip
+                          image: ghcr.io/kube-vip/kube-vip:v1.3.2
+                          args: [manager]
+                          env:
+                            - { name: cp_enable, value: "true" }
+                            - { name: vip_interface, value: "" }
+                            - { name: address, value: {{ .controlPlaneEndpoint | quote }} }
+                            - { name: port, value: "6443" }
+                            - { name: vip_arp, value: "true" }
+                            - { name: vip_leaderelection, value: "true" }
+                            - { name: vip_leaseduration, value: "15" }
+                            - { name: vip_renewdeadline, value: "10" }
+                            - { name: vip_retryperiod, value: "2" }
+                          securityContext:
+                            capabilities:
+                              add: [NET_ADMIN, NET_RAW]
+                          volumeMounts:
+                            - { name: kubeconfig, mountPath: /etc/kubernetes/admin.conf }
+                      volumes:
+                        - name: kubeconfig
+                          hostPath:
+                            path: /etc/kubernetes/admin.conf
+                            type: FileOrCreate
+
+    - name: ssh-keys
+      description: Break-glass SSH keys for "root" on every node, only when given.
+      enabledIf: '{{ if .sshAuthorizedKeys }}true{{ end }}'
+      definitions:
+        - selector:
+            apiVersion: controlplane.cluster.x-k8s.io/v1beta2
+            kind: KubeadmControlPlaneTemplate
+            matchResources:
+              controlPlane: true
+          jsonPatches:
+            - op: add
+              path: /spec/template/spec/kubeadmConfigSpec/users
+              valueFrom:
+                template: '[{"name": "root", "sshAuthorizedKeys": {{ .sshAuthorizedKeys | toJson }}}]'
+        - selector:
+            apiVersion: bootstrap.cluster.x-k8s.io/v1beta2
+            kind: KubeadmConfigTemplate
+            matchResources:
+              machineDeploymentClass:
+                names: [default-worker]
+          jsonPatches:
+            - op: add
+              path: /spec/template/spec/users
+              valueFrom:
+                template: '[{"name": "root", "sshAuthorizedKeys": {{ .sshAuthorizedKeys | toJson }}}]'
+---
+# Template bodies below are placeholders (192.0.2.0/24 is the documentation
+# range); the patches above replace every network and machine field.
+apiVersion: infrastructure.cluster.x-k8s.io/v1alpha2
+kind: ProxmoxClusterTemplate
+metadata:
+  name: proxmox-kubeadm
+  namespace: capi-classes
+spec:
+  template:
+    spec:
+      controlPlaneEndpoint:
+        host: 192.0.2.1
+        port: 6443
+      ipv4Config:
+        addresses: [192.0.2.10-192.0.2.19]
+        prefix: 24
+        gateway: 192.0.2.254
+      dnsServers: [192.0.2.254]
+---
+apiVersion: infrastructure.cluster.x-k8s.io/v1alpha2
+kind: ProxmoxMachineTemplate
+metadata:
+  name: proxmox-kubeadm-control-plane
+  namespace: capi-classes
+spec:
+  template:
+    spec:
+      templateSelector:
+        matchTags: [capi]
+      network:
+        networkDevices:
+          - { name: net0, model: virtio, bridge: vmbr0 }
+---
+apiVersion: infrastructure.cluster.x-k8s.io/v1alpha2
+kind: ProxmoxMachineTemplate
+metadata:
+  name: proxmox-kubeadm-worker
+  namespace: capi-classes
+spec:
+  template:
+    spec:
+      templateSelector:
+        matchTags: [capi]
+      network:
+        networkDevices:
+          - { name: net0, model: virtio, bridge: vmbr0 }
+---
+apiVersion: controlplane.cluster.x-k8s.io/v1beta2
+kind: KubeadmControlPlaneTemplate
+metadata:
+  name: proxmox-kubeadm-control-plane
+  namespace: capi-classes
+spec:
+  template:
+    spec:
+      kubeadmConfigSpec:
+        files:
+          # Kubernetes >= 1.29: during "kubeadm init" admin.conf has no rights
+          # until the control plane is up, so kube-vip uses super-admin.conf on
+          # the first node only.
+          - path: /etc/kube-vip-prepare.sh
+            owner: root:root
+            permissions: "0700"
+            content: |
+              #!/bin/bash
+              set -e
+              if [[ -f /run/kubeadm/kubeadm.yaml ]] || { [[ -f /etc/kubeadm.sh ]] && grep -q -e "kubeadm init" /etc/kubeadm.sh; }; then
+                sed -i 's#path: /etc/kubernetes/admin.conf#path: /etc/kubernetes/super-admin.conf#' \
+                  /etc/kubernetes/manifests/kube-vip.yaml
+              fi
+        preKubeadmCommands:
+          - /etc/kube-vip-prepare.sh
+        initConfiguration:
+          nodeRegistration:
+            kubeletExtraArgs:
+              - name: provider-id
+                value: proxmox://'{{ ds.meta_data.instance_id }}'
+        joinConfiguration:
+          nodeRegistration:
+            kubeletExtraArgs:
+              - name: provider-id
+                value: proxmox://'{{ ds.meta_data.instance_id }}'
+---
+apiVersion: bootstrap.cluster.x-k8s.io/v1beta2
+kind: KubeadmConfigTemplate
+metadata:
+  name: proxmox-kubeadm-worker
+  namespace: capi-classes
+spec:
+  template:
+    spec:
+      joinConfiguration:
+        nodeRegistration:
+          kubeletExtraArgs:
+            - name: provider-id
+              value: proxmox://'{{ ds.meta_data.instance_id }}'

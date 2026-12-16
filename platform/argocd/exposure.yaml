@@ -1,0 +1,119 @@
+# https://argocd.example.com: certificate, Gateway and routes.
+---
+# DNS-01 avoids exposing anything to the internet for issuance - reuses the
+# existing letsencrypt-cloudflare ClusterIssuer (platform/cert-manager/cloudflare-issuer.yaml).
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: argocd-tls
+  namespace: argocd
+spec:
+  secretName: argocd-tls
+  dnsNames:
+    - argocd.example.com
+  issuerRef:
+    name: letsencrypt-cloudflare
+    kind: ClusterIssuer
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: argocd-gateway
+  namespace: argocd
+spec:
+  gatewayClassName: cilium
+  infrastructure:
+    labels:
+      # Matches the Service selector in the CiliumBGPAdvertisement in
+      # platform/cilium/cilium.yaml, so the LoadBalancer IP Cilium allocates for
+      # this Gateway (from cilium-ip-pool) actually gets advertised over BGP.
+      cilium.io/ingress: "true"
+  listeners:
+    - name: https
+      protocol: HTTPS
+      port: 443
+      hostname: argocd.example.com
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - name: argocd-tls
+      allowedRoutes:
+        kinds:
+          - kind: HTTPRoute
+    - name: http
+      protocol: HTTP
+      port: 80
+      hostname: argocd.example.com
+      allowedRoutes:
+        kinds:
+          - kind: HTTPRoute
+---
+# external-dns: DNS-only record argocd.example.com -> private LAN VIP.
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: argocd
+  namespace: argocd
+  annotations:
+    external-dns.alpha.kubernetes.io/cloudflare: "true"
+spec:
+  parentRefs:
+    - name: argocd-gateway
+      sectionName: https
+  hostnames:
+    - argocd.example.com
+  rules:
+    - backendRefs:
+        - name: argocd-server
+          port: 80
+      matches:
+        - path:
+            type: PathPrefix
+            value: /
+---
+# OIDC callback must be HTTPS, so plain HTTP just redirects.
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: argocd-https-redirect
+  namespace: argocd
+spec:
+  parentRefs:
+    - name: argocd-gateway
+      sectionName: http
+  hostnames:
+    - argocd.example.com
+  rules:
+    - filters:
+        - type: RequestRedirect
+          requestRedirect:
+            scheme: https
+            statusCode: 301
+#---
+#apiVersion: traefik.io/v1alpha1
+#kind: IngressRoute
+#metadata:
+#  name: argocd-server
+#  namespace: argocd
+#  annotations:
+#    external-dns.alpha.kubernetes.io/target: traefik.homelab.test
+#    kubernetes.io/ingress.class: traefik-ingress-class
+#spec:
+#  entryPoints:
+#    - websecure
+#  routes:
+#    - kind: Rule
+#      match: Host(`argocd.homelab.test`)
+#      priority: 10
+#      services:
+#        - name: argocd-server
+#          port: 80
+#    - kind: Rule
+#      match: Host(`argocd.homelab.test`) && Header(`Content-Type`, `application/grpc`)
+#      priority: 11
+#      services:
+#        - name: argocd-server
+#          port: 80
+#          scheme: h2c
+#  tls:
+#    certResolver: default

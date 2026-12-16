@@ -1,0 +1,22 @@
+# Small self-service cluster on Proxmox VMs with Talos Linux (ClusterClass
+# proxmox-talos). Addresses come from the tenant VLAN 60 (10.10.0.0/24):
+# one API VIP from .10-.49 and a node range from .50-.249; the portal will
+# allocate them per cluster.
+apiVersion: platform.example.com/v1alpha1
+kind: TenantCluster
+metadata:
+  name: pmx-small
+spec:
+  provider: proxmox
+  kubernetesVersion: v1.35.12
+  controlPlaneReplicas: 1
+  workers:
+    - name: general
+      replicas: 1
+  proxmox:
+    bootstrap: talos                 # or kubeadm (Ubuntu, needs an Ubuntu template)
+    controlPlaneEndpoint: 10.10.0.10
+    nodeAddresses: ["10.10.0.50-10.10.0.54"]
+  variables:
+    # Optional sizes (defaults: 2 cores, 4096 MiB, 40 GiB).
+    workerMachine: { cores: 2, memoryMiB: 4096, diskGiB: 40 }

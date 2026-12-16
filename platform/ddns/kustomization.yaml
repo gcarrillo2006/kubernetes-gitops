@@ -1,0 +1,6 @@
+# Plain manifests of this component, applied by its Argo CD app
+# (argocd/platform/). Helm values files here are read by the app directly.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - cloudflare-ddns.yaml

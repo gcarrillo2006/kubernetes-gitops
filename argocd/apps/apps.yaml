@@ -1,0 +1,50 @@
+# Wave 5: business apps, one Application per (app, cluster).
+#
+# Every apps/<app>/overlays/<cluster>/target.yaml becomes an Application
+# "<app>-<cluster>" that syncs that overlay to the Argo CD cluster named in it.
+# Different clusters can run different versions: each overlay pins its own
+# image tags. App CI (in the app's own repo) only bumps the overlays it is told
+# to (normally the homelab one); promote to other clusters by copying the tag.
+#
+# Add a cluster for an app: copy an overlay folder, edit target.yaml and the tags.
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: apps
+  namespace: argocd
+  annotations:
+    argocd.argoproj.io/sync-wave: "5"
+spec:
+  goTemplate: true
+  goTemplateOptions: ["missingkey=error"]
+  generators:
+    - git:
+        repoURL: https://git.example.com/infrastructure/kubernetes.git
+        revision: main
+        files:
+          - path: apps/*/overlays/*/target.yaml
+  syncPolicy:
+    # Removing an overlay folder deletes the Application, never its resources.
+    preserveResourcesOnDeletion: true
+  template:
+    metadata:
+      name: '{{ index .path.segments 1 }}-{{ .path.basename }}'
+      labels:
+        app.example.com/name: '{{ index .path.segments 1 }}'
+        app.example.com/cluster: '{{ .cluster }}'
+    spec:
+      project: apps
+      source:
+        repoURL: https://git.example.com/infrastructure/kubernetes.git
+        targetRevision: main
+        path: '{{ .path.path }}'
+      destination:
+        name: '{{ .cluster }}'
+        namespace: '{{ .namespace }}'
+      syncPolicy:
+        automated:
+          prune: true
+          selfHeal: true
+        syncOptions:
+          # Large ConfigMaps (Grafana dashboards) don't fit client-side apply.
+          - ServerSideApply=true

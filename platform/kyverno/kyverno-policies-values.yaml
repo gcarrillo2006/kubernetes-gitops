@@ -1,0 +1,260 @@
+# Helm values for the kyverno-policies release - the upstream implementation of
+# the Kubernetes Pod Security Standards as Kyverno ValidatingPolicies.
+#
+#   helm upgrade --install kyverno-policies kyverno/kyverno-policies \
+#     --namespace kyverno \
+#     --version 3.10.0 \
+#     --values platform/kyverno/kyverno-policies-values.yaml
+#
+# WHY THIS REPLACED HAND-WRITTEN POLICIES
+# policies.yaml used to carry seven hand-rolled approximations of the Pod
+# Security Standards. They only ever inspected spec.containers, so an
+# initContainer or an ephemeralContainer could do anything it liked - run
+# privileged, mount a hostPath, keep every capability - and nothing reported
+# it. They were also missing eight PSS controls outright: host ports, host
+# process, sysctls, SELinux, AppArmor, procMount, volume types and host
+# probes.
+#
+# This chart is the upstream implementation of the same standard. It is
+# version-aware (podSecurityVersion below behaves exactly like the
+# pod-security.kubernetes.io/enforce-version namespace label), it handles the
+# cases a hand-written rule reliably gets wrong - Windows pods, which the Pod
+# API exempts from seccomp; containers inheriting a pod-level profile; the
+# distinction between "unset" and "explicitly Unconfined" - and it covers all
+# three container lists everywhere. Keeping up with it by hand was never going
+# to be worth it.
+#
+# WHAT IS STILL HAND-WRITTEN
+# policies.yaml now holds only the four rules that are NOT part of the Pod
+# Security Standards and have no upstream equivalent:
+#   require-read-only-root-filesystem   (readOnlyRootFilesystem is not a PSS
+#                                        control - PSS never requires it)
+#   require-resource-limits
+#   disallow-latest-tag
+#   restrict-image-registries
+#
+# ---------------------------------------------------------------------------
+# Profile
+# ---------------------------------------------------------------------------
+
+# Restricted = the 12 Baseline policies plus 7 more. Baseline alone would not
+# have covered what the old hand-written rules were reaching for
+# (allowPrivilegeEscalation, runAsNonRoot, drop ALL, explicit seccomp).
+podSecurityStandard: restricted
+
+# Pins the policies to the Pod Security Admission rules as of Kubernetes 1.35,
+# which is what this cluster runs (v1.35.10).
+#
+# Deliberately NOT "latest". "latest" resolves against the cluster's minor
+# version at chart install/upgrade time and then sticks, so it is not
+# self-updating either - it just hides which version you are on, and the chart
+# warns it can end up MORE permissive than real PSA for that version.
+#
+# >>> UPGRADING THE CLUSTER TO 1.36 <<<
+# This pin does not move on its own. After the control plane is on 1.36, set
+# this to v1.36 and re-run the helm upgrade in the header. Until you do, the
+# policies keep evaluating 1.35 semantics against a 1.36 API server - safe,
+# because PSA only ever adds or relaxes controls between minors, but it means
+# any control 1.36 introduces goes unchecked, and any relaxation 1.36 makes
+# will be reported as a violation here when the API server itself would admit
+# it. Do it as a follow-up step, not during the cluster upgrade: bumping both
+# at once makes a new finding ambiguous between "1.36 changed the rule" and
+# "the upgrade changed a workload".
+podSecurityVersion: v1.35
+
+podSecuritySeverity: medium
+
+# Kubernetes 1.35 Pod Security Admission always relaxes disallow-proc-mount,
+# require-run-as-nonroot and require-run-as-non-root-user for pods that set
+# spec.hostUsers: false (user namespaces). Left false while pinned to v1.35,
+# these policies would deny pods that PSA itself admits - so this matches the
+# API server rather than being stricter than it by accident. Stays correct on
+# 1.36; the relaxation is permanent from 1.35 onwards.
+podSecurityUserNamespaces: true
+
+# Part of PSS Restricted (runAsUser must not be 0 when set), but shipped by the
+# chart as opt-in rather than in the default Restricted set. Included so the
+# profile is actually complete.
+includeRestrictedPolicies:
+  - require-run-as-non-root-user
+
+# ---------------------------------------------------------------------------
+# Posture
+# ---------------------------------------------------------------------------
+
+# Audit, exactly as before: violations are recorded in PolicyReports and
+# nothing is blocked. Read the reports for a few days, fix or exclude what
+# shows up, and only then move individual policies to Enforce with
+# validationFailureActionByPolicy below.
+validationFailureAction: Audit
+# Baseline Pod Security (host access, privileged containers, escapes) is
+# enforced: such pods are rejected. The restricted set and the custom policies
+# stay Audit (reported only): several upstream controllers don't meet them.
+# Exceptions are per policy in vpolExcludeByPolicy below, each with a reason.
+validationFailureActionByPolicy:
+  disallow-capabilities: Enforce
+  disallow-host-namespaces: Enforce
+  disallow-host-path: Enforce
+  disallow-host-ports: Enforce
+  disallow-host-probes: Enforce
+  disallow-host-process: Enforce
+  disallow-privileged-containers: Enforce
+  disallow-proc-mount: Enforce
+  disallow-selinux: Enforce
+  restrict-apparmor-profiles: Enforce
+  restrict-seccomp: Enforce
+  restrict-sysctls: Enforce
+
+# Audit-only policies must never block admission, so a Kyverno outage fails
+# open. The chart default is Fail. Revisit this together with
+# admissionController.replicas in kyverno-values.yaml before setting any
+# policy to Enforce.
+failurePolicy: Ignore
+
+# To promote one policy once its report is clean:
+# validationFailureActionByPolicy:
+#   disallow-host-path: Enforce
+
+# ---------------------------------------------------------------------------
+# Exclusions
+# ---------------------------------------------------------------------------
+# Control plane and the infrastructure whose own charts own their pod specs.
+# These would otherwise produce several hundred permanent, un-actionable
+# findings. The resourceFilters in kyverno-values.yaml are not enough on their
+# own: they only short-circuit the ADMISSION path, and the reports controller's
+# background scan ignores them.
+#
+# excludeNamespaces is rendered by the chart into a CEL matchCondition on each
+# policy, which is how a ValidatingPolicy expresses "not these namespaces" -
+# matchConstraints itself can only select namespaces by label.
+vpolExclude:
+  excludeNamespaces:
+    - kube-system
+    - kube-public
+    - kube-node-lease
+    - cilium-secrets
+    - gpu-operator
+    - node-feature-discovery
+    - monitoring
+    - cert-manager
+    - gateway-system
+    - nvidia-device-plugin
+    - topolvm-system
+    - rook-ceph
+    # Not deployed yet; excluded in advance.
+    - argocd
+
+# A per-policy entry REPLACES the global list entirely rather than adding to
+# it, so both lists below repeat the twelve above. YAML cannot concatenate
+# lists, and an anchor would only alias the shared twelve without the extra
+# entry - so this is written out rather than being clever. Keep the three
+# lists in sync.
+#
+# llm-serving runs sglang and vLLM as root: the images cache model weights
+# under /root/.cache and torch compiles kernels at startup. That is a known,
+# accepted exception rather than something to fix, so its root-related
+# findings are suppressed instead of being read and dismissed every time.
+# Everything else in PSS Restricted still applies to llm-serving.
+vpolExcludeByPolicy:
+  # image-builder: Packer serves the Ubuntu autoinstall over hostNetwork (ubuntu-build, suspended).
+  disallow-host-namespaces:
+    excludeNamespaces:
+      - kube-system
+      - kube-public
+      - kube-node-lease
+      - cilium-secrets
+      - gpu-operator
+      - node-feature-discovery
+      - monitoring
+      - cert-manager
+      - gateway-system
+      - nvidia-device-plugin
+      - topolvm-system
+      - rook-ceph
+      - argocd
+      - image-builder
+  # velero: node-agent reads pod volumes from /var/lib/kubelet on each node.
+  disallow-host-path:
+    excludeNamespaces:
+      - kube-system
+      - kube-public
+      - kube-node-lease
+      - cilium-secrets
+      - gpu-operator
+      - node-feature-discovery
+      - monitoring
+      - cert-manager
+      - gateway-system
+      - nvidia-device-plugin
+      - topolvm-system
+      - rook-ceph
+      - argocd
+      - velero
+  # buildkit, ci: rootless BuildKit needs unconfined AppArmor and seccomp.
+  restrict-apparmor-profiles:
+    excludeNamespaces:
+      - kube-system
+      - kube-public
+      - kube-node-lease
+      - cilium-secrets
+      - gpu-operator
+      - node-feature-discovery
+      - monitoring
+      - cert-manager
+      - gateway-system
+      - nvidia-device-plugin
+      - topolvm-system
+      - rook-ceph
+      - argocd
+      - buildkit
+      - ci
+  # buildkit, ci: rootless BuildKit needs unconfined AppArmor and seccomp.
+  restrict-seccomp:
+    excludeNamespaces:
+      - kube-system
+      - kube-public
+      - kube-node-lease
+      - cilium-secrets
+      - gpu-operator
+      - node-feature-discovery
+      - monitoring
+      - cert-manager
+      - gateway-system
+      - nvidia-device-plugin
+      - topolvm-system
+      - rook-ceph
+      - argocd
+      - buildkit
+      - ci
+  require-run-as-nonroot:
+    excludeNamespaces:
+      - kube-system
+      - kube-public
+      - kube-node-lease
+      - cilium-secrets
+      - gpu-operator
+      - node-feature-discovery
+      - monitoring
+      - cert-manager
+      - gateway-system
+      - nvidia-device-plugin
+      - topolvm-system
+      - rook-ceph
+      - argocd
+      - llm-serving
+  require-run-as-non-root-user:
+    excludeNamespaces:
+      - kube-system
+      - kube-public
+      - kube-node-lease
+      - cilium-secrets
+      - gpu-operator
+      - node-feature-discovery
+      - monitoring
+      - cert-manager
+      - gateway-system
+      - nvidia-device-plugin
+      - topolvm-system
+      - rook-ceph
+      - argocd
+      - llm-serving

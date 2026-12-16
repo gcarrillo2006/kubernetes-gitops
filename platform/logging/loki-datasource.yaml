@@ -1,0 +1,46 @@
+# Registers Loki as a Grafana datasource.
+#
+# Picked up by Grafana's datasource sidecar, which watches every namespace
+# (NAMESPACE=ALL) for ConfigMaps labelled grafana_datasource=1 - the same
+# mechanism kube-prometheus-stack uses for its own Prometheus and Alertmanager
+# datasources. No Grafana restart or helm change is needed; the sidecar writes
+# the file and Grafana reloads it.
+#
+#   kubectl apply -f platform/logging/loki-datasource.yaml
+#
+# After this, Grafana -> Explore -> pick "Loki" and query, e.g.
+#   {namespace="kube-system"}
+#   {app="infrastructure-portal"} |= "error"
+#   {job="etcd"}                      (once the etcd hosts are shipping)
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: loki-grafana-datasource
+  namespace: monitoring
+  labels:
+    grafana_datasource: "1"
+data:
+  loki-datasource.yaml: |-
+    apiVersion: 1
+    datasources:
+      - name: Loki
+        type: loki
+        uid: loki
+        access: proxy
+        # The chart's nginx gateway is disabled, so this is the single binary's
+        # own Service - see platform/logging/loki-values.yaml.
+        url: http://loki.monitoring.svc.cluster.local:3100
+        isDefault: false
+        jsonData:
+          # Loki runs with auth_enabled: false (single tenant), but it still
+          # wants an org id on queries; "fake" is the value Loki itself uses
+          # internally for the single-tenant case.
+          httpHeaderName1: X-Scope-OrgID
+          # Keep Grafana from asking Loki for more than it can answer quickly.
+          maxLines: 1000
+          timeout: 60
+          # Links a log line's trace id to a tracing datasource if one is ever
+          # added; harmless until then.
+          derivedFields: []
+        secureJsonData:
+          httpHeaderValue1: fake

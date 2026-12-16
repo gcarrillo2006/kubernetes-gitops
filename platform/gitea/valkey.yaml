@@ -1,0 +1,102 @@
+# Valkey for Gitea's queue and cache, shared by the Gitea replicas.
+# One pod with its append-only file on NFS, so a node drain just moves it to
+# another node (seconds); queued jobs survive the move. Password: SealedSecret
+# gitea-valkey (key "password"; Gitea reads the queue-conn / cache-conn keys).
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: gitea-valkey
+  namespace: gitea
+spec:
+  storageClassName: nfs
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: gitea-valkey
+  namespace: gitea
+spec:
+  selector:
+    app: gitea-valkey
+  ports:
+    - name: valkey
+      port: 6379
+      targetPort: 6379
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gitea-valkey
+  namespace: gitea
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate   # one writer on the AOF
+  selector:
+    matchLabels:
+      app: gitea-valkey
+  template:
+    metadata:
+      labels:
+        app: gitea-valkey
+    spec:
+      automountServiceAccountToken: false
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: nvidia.com/gpu.present
+                    operator: NotIn
+                    values: ["true"]
+      securityContext:
+        runAsUser: 999
+        runAsGroup: 999
+        fsGroup: 999
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: valkey
+          image: valkey/valkey:9.2.2
+          command: ["sh", "-c"]
+          args:
+            - exec valkey-server --dir /data --appendonly yes --appendfsync everysec
+              --save "" --maxmemory 192mb --maxmemory-policy noeviction
+              --requirepass "$VALKEY_PASSWORD"
+          env:
+            - name: VALKEY_PASSWORD
+              valueFrom:
+                secretKeyRef: { name: gitea-valkey, key: password }
+            - name: REDISCLI_AUTH   # used by valkey-cli in the probes
+              valueFrom:
+                secretKeyRef: { name: gitea-valkey, key: password }
+          ports:
+            - containerPort: 6379
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          readinessProbe:
+            exec:
+              command: ["valkey-cli", "ping"]
+            periodSeconds: 5
+          livenessProbe:
+            exec:
+              command: ["valkey-cli", "ping"]
+            initialDelaySeconds: 15
+            periodSeconds: 10
+          resources:
+            requests: { cpu: 20m, memory: 64Mi }
+            limits: { memory: 256Mi }
+          volumeMounts:
+            - name: data
+              mountPath: /data
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: gitea-valkey

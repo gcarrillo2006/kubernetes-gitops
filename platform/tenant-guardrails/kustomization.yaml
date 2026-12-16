@@ -1,0 +1,7 @@
+# Rules that keep clients apart on the shared management cluster.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - namespace.yaml
+  - tenant-domains.yaml
+  - ingress-hosts.yaml

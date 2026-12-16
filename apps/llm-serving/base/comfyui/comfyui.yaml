@@ -1,0 +1,382 @@
+# ComfyUI video generation (Wan 2.2) on the cluster GPUs.
+#
+# The 3090 belongs to Qwen3.8 27B (it serves more clients); video borrows a
+# GPU only while rendering. Deployments leave replicas to switch-gpu.sh:
+#   ./switch-gpu.sh video       # 3080 Ti -> ComfyUI (Wan 2.2 14B GGUF + 5B); 3090 stays on Qwen
+#   ./switch-gpu.sh video-3090  # 3090 -> ComfyUI (5B, fastest; takes Qwen3.8 offline)
+#   ./switch-gpu.sh llm         # everything back to vLLM
+# The comfyui-idle-return CronJob (comfyui-idle-return.yaml) also hands the
+# GPU back to vLLM after 30 idle minutes.
+#
+# Models:
+# - Wan 2.2 TI2V-5B fp16 (10 GB): fits fully in VRAM; the only video model that
+#   works on the 3090 node, which has just 16 GB of system RAM.
+# - Wan 2.2 A14B T2V/I2V GGUF Q4_K_M + lightx2v 4-step LoRAs: two ~9.7 GB
+#   experts used one after the other. Meant for the 3080 Ti node, whose 64 GB
+#   of RAM holds the expert that is not on the GPU.
+#
+# comfyui.example.com goes to whichever worker is up (only one at a time).
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: comfyui-data
+  namespace: llm-serving
+spec:
+  accessModes: ["ReadWriteMany"]
+  storageClassName: nfs
+  resources:
+    requests:
+      storage: 80Gi
+---
+# Shared bootstrap: installs a pinned ComfyUI release onto the PVC on first
+# start (into a per-worker venv so the two workers never pip-install into the
+# same directory at once), then launches it.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: comfyui-start
+  namespace: llm-serving
+data:
+  COMFYUI_VERSION: "v0.45.0"
+  # Custom node "Local LLM Prompt (vLLM)": takes a prompt in any language and
+  # returns a detailed English prompt written by the cluster's Qwen via vLLM.
+  # Wire its output into the positive CLIPTextEncode "text" input.
+  local_llm_prompt.py: |
+    import json
+    import re
+    import urllib.request
+
+    ENDPOINTS = ("http://vllm-service.llm-serving.svc.cluster.local/v1,"
+                 "http://vllm-3080ti-service.llm-serving.svc.cluster.local/v1")
+
+    SYSTEM = {
+        "translate + expand": (
+            "You write prompts for the Wan 2.2 text-to-video model. The user describes a video idea, "
+            "possibly in Spanish or another language. Rewrite it as ONE detailed English paragraph of "
+            "60-120 words covering: the subject and what it does, the setting, lighting, camera shot and "
+            "camera movement, style and mood. Keep every detail the user gave; do not invent extra "
+            "characters, logos or on-screen text. Copy any text inside quotes exactly as written. "
+            "Reply with the prompt only."),
+        "translate only": (
+            "Translate the user's text into natural English for a video generation prompt. Keep the "
+            "meaning and every detail; copy any text inside quotes exactly as written. Reply with the "
+            "translation only."),
+    }
+
+    def _get(url, timeout):
+        return json.load(urllib.request.urlopen(url, timeout=timeout))
+
+    class LocalLLMPrompt:
+        CATEGORY = "text/llm"
+        RETURN_TYPES = ("STRING",)
+        RETURN_NAMES = ("prompt",)
+        FUNCTION = "run"
+        DESCRIPTION = "Translate/expand a prompt into English with the cluster's vLLM (Qwen)."
+
+        @classmethod
+        def INPUT_TYPES(cls):
+            return {"required": {
+                "text": ("STRING", {"multiline": True, "default": "",
+                                    "tooltip": "Your idea, in any language."}),
+                "mode": (["translate + expand", "translate only", "off"],),
+                "temperature": ("FLOAT", {"default": 0.3, "min": 0.0, "max": 1.5, "step": 0.05}),
+                "endpoints": ("STRING", {"default": ENDPOINTS,
+                                         "tooltip": "OpenAI-compatible /v1 URLs, tried in order."}),
+            }}
+
+        def run(self, text, mode, temperature, endpoints):
+            text = text.strip()
+            if mode == "off" or not text:
+                return (text,)
+            errors = []
+            for ep in [e.strip().rstrip("/") for e in endpoints.split(",") if e.strip()]:
+                try:
+                    model = _get(f"{ep}/models", 5)["data"][0]["id"]
+                except Exception as e:  # GPU busy rendering / vLLM down: try the next one
+                    errors.append(f"{ep}: {e}")
+                    continue
+                body = {
+                    "model": model,
+                    "messages": [{"role": "system", "content": SYSTEM[mode]},
+                                 {"role": "user", "content": text}],
+                    "temperature": temperature,
+                    "max_tokens": 400,
+                    # Qwen3: answer directly instead of spending tokens on <think>.
+                    "chat_template_kwargs": {"enable_thinking": False},
+                }
+                req = urllib.request.Request(f"{ep}/chat/completions", data=json.dumps(body).encode(),
+                                             headers={"Content-Type": "application/json"})
+                out = json.load(urllib.request.urlopen(req, timeout=180))["choices"][0]["message"]["content"] or ""
+                out = re.sub(r"<think>.*?</think>", "", out, flags=re.S).strip()
+                print(f"[LocalLLMPrompt] {model} @ {ep}:\n  in:  {text}\n  out: {out}")
+                return (out,)
+            raise RuntimeError("No vLLM endpoint answered (is an LLM GPU switched to ComfyUI?):\n" + "\n".join(errors))
+
+    NODE_CLASS_MAPPINGS = {"LocalLLMPrompt": LocalLLMPrompt}
+    NODE_DISPLAY_NAME_MAPPINGS = {"LocalLLMPrompt": "Local LLM Prompt (vLLM)"}
+  start.sh: |
+    set -eu
+    V="$COMFYUI_VERSION"
+    APP=/data/app/ComfyUI-$V
+    if [ ! -f "$APP/.installed" ]; then
+      mkdir -p /data/app
+      python - "$V" "$APP" <<'EOF'
+    import sys, tarfile, urllib.request, io, os, shutil
+    v, app = sys.argv[1], sys.argv[2]
+    url = f"https://github.com/Comfy-Org/ComfyUI/archive/refs/tags/{v}.tar.gz"
+    data = urllib.request.urlopen(url).read()
+    tmp = app + ".tmp"
+    shutil.rmtree(tmp, ignore_errors=True)
+    with tarfile.open(fileobj=io.BytesIO(data)) as t:
+        t.extractall(tmp, filter="data")
+    top = os.path.join(tmp, os.listdir(tmp)[0])
+    shutil.rmtree(app, ignore_errors=True)
+    os.rename(top, app)
+    shutil.rmtree(tmp)
+    EOF
+      touch "$APP/.installed"
+    fi
+    VENV=/data/venv/$WORKER-$V
+    if [ ! -f "$VENV/.installed" ]; then
+      python -m venv --system-site-packages "$VENV"
+      "$VENV/bin/pip" install --no-cache-dir -r "$APP/requirements.txt"
+      touch "$VENV/.installed"
+    fi
+    GGUF_SHA=6ea2651e7df66d7585f6ffee804b20e92fb38b8a  # city96/ComfyUI-GGUF, pinned
+    NODE="$APP/custom_nodes/ComfyUI-GGUF"
+    if [ ! -f "$NODE/.installed-$GGUF_SHA" ]; then
+      python - "$GGUF_SHA" "$NODE" <<'EOF'
+    import sys, tarfile, urllib.request, io, os, shutil
+    sha, dest = sys.argv[1], sys.argv[2]
+    data = urllib.request.urlopen(f"https://github.com/city96/ComfyUI-GGUF/archive/{sha}.tar.gz").read()
+    tmp = dest + ".tmp"
+    shutil.rmtree(tmp, ignore_errors=True)
+    with tarfile.open(fileobj=io.BytesIO(data)) as t:
+        t.extractall(tmp, filter="data")
+    shutil.rmtree(dest, ignore_errors=True)
+    os.rename(os.path.join(tmp, os.listdir(tmp)[0]), dest)
+    shutil.rmtree(tmp)
+    EOF
+      touch "$NODE/.installed-$GGUF_SHA"
+    fi
+    if [ ! -f "$VENV/.gguf-$GGUF_SHA" ]; then
+      "$VENV/bin/pip" install --no-cache-dir -r "$NODE/requirements.txt"
+      touch "$VENV/.gguf-$GGUF_SHA"
+    fi
+    mkdir -p "$APP/custom_nodes/local_llm_prompt"
+    cp /scripts/local_llm_prompt.py "$APP/custom_nodes/local_llm_prompt/__init__.py"
+    cat > /tmp/extra_model_paths.yaml <<'EOF'
+    pvc:
+      base_path: /data/models
+      diffusion_models: diffusion_models
+      text_encoders: text_encoders
+      vae: vae
+      loras: loras
+      checkpoints: checkpoints
+      latent_upscale_models: latent_upscale_models
+    EOF
+    mkdir -p /data/output /data/input "/data/user/$WORKER"
+    cd "$APP"
+    exec "$VENV/bin/python" main.py --listen 0.0.0.0 --port 8188 \
+      --extra-model-paths-config /tmp/extra_model_paths.yaml \
+      --output-directory /data/output \
+      --input-directory /data/input \
+      --user-directory "/data/user/$WORKER" \
+      $EXTRA_ARGS
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: comfyui-3090
+  namespace: llm-serving
+  labels: { app: comfyui, gpu: rtx3090 }
+spec:
+  # replicas deliberately omitted: switch-gpu.sh owns the scale, so a
+  # re-apply never kicks ComfyUI off (or onto) a GPU.
+  strategy: { type: Recreate }  # single GPU: free it before starting a new pod
+  selector:
+    matchLabels: { app: comfyui, gpu: rtx3090 }
+  template:
+    metadata:
+      labels: { app: comfyui, gpu: rtx3090 }
+    spec:
+      nodeSelector:
+        kubernetes.io/hostname: kube-agent-gpu-01
+      runtimeClassName: nvidia
+      automountServiceAccountToken: false
+      # Default cluster DNS: the prompt-translation node calls vllm-service.
+      securityContext:
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+      - name: comfyui
+        image: docker.io/pytorch/pytorch:2.8.0-cuda12.8-cudnn9-runtime
+        command: ["/bin/bash", "/scripts/start.sh"]
+        env:
+        - { name: WORKER, value: rtx3090 }
+        - { name: EXTRA_ARGS, value: "" }
+        - name: COMFYUI_VERSION
+          valueFrom: { configMapKeyRef: { name: comfyui-start, key: COMFYUI_VERSION } }
+        ports:
+        - { containerPort: 8188, name: http }
+        startupProbe:   # first start pip-installs ComfyUI: allow up to 30 min
+          httpGet: { path: /, port: http }
+          periodSeconds: 20
+          failureThreshold: 90
+        readinessProbe:
+          httpGet: { path: /, port: http }
+          periodSeconds: 10
+        livenessProbe:  # generous: a long render can make the UI slow to answer
+          httpGet: { path: /, port: http }
+          periodSeconds: 60
+          timeoutSeconds: 30
+          failureThreshold: 5
+        resources:
+          # The node has 16 GB RAM total; this fits once vLLM has released it.
+          requests: { cpu: "2", memory: 9Gi, nvidia.com/gpu: "1" }
+          limits: { cpu: "4", memory: 13Gi, nvidia.com/gpu: "1" }
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities: { drop: ["ALL"] }
+        volumeMounts:
+        - { name: data, mountPath: /data }
+        - { name: scripts, mountPath: /scripts }
+        - { name: dshm, mountPath: /dev/shm }
+      volumes:
+      - name: data
+        persistentVolumeClaim: { claimName: comfyui-data }
+      - name: scripts
+        configMap: { name: comfyui-start }
+      - name: dshm
+        emptyDir: { medium: Memory, sizeLimit: 2Gi }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: comfyui-3080ti
+  namespace: llm-serving
+  labels: { app: comfyui, gpu: rtx3080ti }
+spec:
+  # replicas deliberately omitted: switch-gpu.sh owns the scale, so a
+  # re-apply never kicks ComfyUI off (or onto) a GPU.
+  strategy: { type: Recreate }
+  selector:
+    matchLabels: { app: comfyui, gpu: rtx3080ti }
+  template:
+    metadata:
+      labels: { app: comfyui, gpu: rtx3080ti }
+    spec:
+      nodeSelector:
+        kubernetes.io/hostname: kube-agent-gpu-02
+      runtimeClassName: nvidia
+      automountServiceAccountToken: false
+      # Default cluster DNS: the prompt-translation node calls vllm-service.
+      securityContext:
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+      - name: comfyui
+        image: docker.io/pytorch/pytorch:2.8.0-cuda12.8-cudnn9-runtime
+        command: ["/bin/bash", "/scripts/start.sh"]
+        env:
+        - { name: WORKER, value: rtx3080ti }
+        # 12 GB VRAM: ComfyUI's dynamic loading keeps what does not fit (the
+        # idle 14B expert, text encoders, LTX-2.5 overflow) in this node's RAM.
+        # --cache-ram 16: drop cached models once the *node* has <16 GB free.
+        # ComfyUI measures node RAM, not this pod's limit, so with a 64 GB node
+        # and a 52Gi limit this evicts before the cgroup OOM-kills the pod.
+        # Measured: Wan 2.2 14B GGUF peaked at 36.8 GiB.
+        - { name: EXTRA_ARGS, value: "--cache-ram 16" }
+        - name: COMFYUI_VERSION
+          valueFrom: { configMapKeyRef: { name: comfyui-start, key: COMFYUI_VERSION } }
+        ports:
+        - { containerPort: 8188, name: http }
+        startupProbe:
+          httpGet: { path: /, port: http }
+          periodSeconds: 20
+          failureThreshold: 90
+        readinessProbe:
+          httpGet: { path: /, port: http }
+          periodSeconds: 10
+        livenessProbe:
+          httpGet: { path: /, port: http }
+          periodSeconds: 60
+          timeoutSeconds: 30
+          failureThreshold: 5
+        resources:
+          requests: { cpu: "4", memory: 32Gi, nvidia.com/gpu: "1" }
+          limits: { cpu: "12", memory: 52Gi, nvidia.com/gpu: "1" }
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities: { drop: ["ALL"] }
+        volumeMounts:
+        - { name: data, mountPath: /data }
+        - { name: scripts, mountPath: /scripts }
+        - { name: dshm, mountPath: /dev/shm }
+      volumes:
+      - name: data
+        persistentVolumeClaim: { claimName: comfyui-data }
+      - name: scripts
+        configMap: { name: comfyui-start }
+      - name: dshm
+        emptyDir: { medium: Memory, sizeLimit: 4Gi }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: comfyui-3090
+  namespace: llm-serving
+spec:
+  selector: { app: comfyui, gpu: rtx3090 }
+  ports:
+  - { port: 8188, targetPort: http, name: http }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: comfyui-3080ti
+  namespace: llm-serving
+spec:
+  selector: { app: comfyui, gpu: rtx3080ti }
+  ports:
+  - { port: 8188, targetPort: http, name: http }
+---
+# Whichever worker is running. switch-gpu.sh never runs both at once, so this
+# never balances between two separate ComfyUI queues.
+apiVersion: v1
+kind: Service
+metadata:
+  name: comfyui
+  namespace: llm-serving
+spec:
+  selector: { app: comfyui }
+  ports:
+  - { port: 8188, targetPort: http, name: http }
+---
+# Same pattern as vllm-ingress: Cloudflare DNS record pointing at the private
+# Cilium LB IP, so it only resolves to something reachable from the LAN.
+# ComfyUI has no auth - do not point this at a public IP.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: comfyui-ingress
+  namespace: llm-serving
+  annotations:
+    cert-manager.io/cluster-issuer: letsencrypt-cloudflare
+    external-dns.alpha.kubernetes.io/cloudflare: "true"
+spec:
+  ingressClassName: cilium
+  tls:
+  - hosts:
+    - comfyui.example.com
+    secretName: comfyui-example-com-tls
+  rules:
+  - host: comfyui.example.com
+    http:
+      paths:
+      - path: /
+        pathType: Prefix
+        backend:
+          service:
+            name: comfyui
+            port:
+              number: 8188

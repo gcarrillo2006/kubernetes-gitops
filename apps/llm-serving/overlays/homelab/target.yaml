@@ -1,0 +1,3 @@
+# Read by the "apps" ApplicationSet (argocd/apps/apps.yaml), not by kustomize.
+cluster: in-cluster
+namespace: llm-serving

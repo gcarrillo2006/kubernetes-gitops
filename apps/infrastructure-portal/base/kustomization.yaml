@@ -1,0 +1,17 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - namespace.yaml
+  - serviceaccount.yaml
+  - registry-pull.sealedsecret.yaml
+  - r2-backups.sealedsecret.yaml
+  - portal-gitea.sealedsecret.yaml
+  - database.yaml
+  - deployment.yaml
+  - gateway.yaml
+  - routes.yaml
+  - networkpolicy.yaml
+configMapGenerator:
+  - name: portal-plans
+    namespace: infrastructure-portal
+    files: [plans.json]

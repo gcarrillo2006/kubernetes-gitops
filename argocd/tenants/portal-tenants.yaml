@@ -1,0 +1,99 @@
+# One Application per client folder in infrastructure/tenants (clients/<id>/),
+# written by the infrastructure portal. See platform/infrastructure-portal.
+#
+# Safety: applicationsSync create-update means the ApplicationSet never
+# deletes an Application (a Git outage or a bad commit can't remove clusters
+# in bulk). A cluster is removed by deleting clients/<id>/k8s.yaml: the folder
+# stays (README.md) and the Application prunes the TenantCluster.
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: portal-tenants
+  namespace: argocd
+  annotations:
+    argocd.argoproj.io/sync-wave: "4"
+spec:
+  goTemplate: true
+  goTemplateOptions: ["missingkey=error"]
+  syncPolicy:
+    applicationsSync: create-update
+    preserveResourcesOnDeletion: true
+  generators:
+    - git:
+        repoURL: https://git.example.com/infrastructure/tenants.git
+        revision: main
+        directories:
+          - path: clients/*
+  template:
+    metadata:
+      name: portal-{{ .path.basename }}
+      labels:
+        platform.example.com/tenant: "{{ .path.basename }}"
+        portal.example.com/client: "{{ .path.basename }}"
+    spec:
+      project: portal-tenants
+      source:
+        repoURL: https://git.example.com/infrastructure/tenants.git
+        targetRevision: main
+        path: "{{ .path.path }}"
+        directory:
+          include: "*.yaml"
+      destination:
+        server: https://kubernetes.default.svc
+        namespace: tenant-{{ .path.basename }}
+      syncPolicy:
+        automated:
+          prune: true
+          selfHeal: true
+          allowEmpty: true
+        managedNamespaceMetadata:
+          labels:
+            platform.example.com/tenant: "{{ .path.basename }}"
+        syncOptions:
+          - CreateNamespace=true
+          - ServerSideApply=true
+---
+# The portal's Role in each portal client namespace (same folders).
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: portal-tenant-access
+  namespace: argocd
+  annotations:
+    argocd.argoproj.io/sync-wave: "4"
+spec:
+  goTemplate: true
+  goTemplateOptions: ["missingkey=error"]
+  syncPolicy:
+    applicationsSync: create-update
+  generators:
+    - git:
+        repoURL: https://git.example.com/infrastructure/tenants.git
+        revision: main
+        directories:
+          - path: clients/*
+  template:
+    metadata:
+      name: portal-access-{{ .path.basename }}
+      labels:
+        portal.example.com/client: "{{ .path.basename }}"
+    spec:
+      project: portal-tenant-access
+      source:
+        repoURL: https://git.example.com/infrastructure/kubernetes.git
+        targetRevision: main
+        path: platform/infrastructure-portal/tenant-access
+        kustomize:
+          namespace: tenant-{{ .path.basename }}
+      destination:
+        server: https://kubernetes.default.svc
+        namespace: tenant-{{ .path.basename }}
+      syncPolicy:
+        automated:
+          prune: true
+          selfHeal: true
+        managedNamespaceMetadata:
+          labels:
+            platform.example.com/tenant: "{{ .path.basename }}"
+        syncOptions:
+          - CreateNamespace=true

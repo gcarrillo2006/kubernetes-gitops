@@ -1,0 +1,10 @@
+# CAPZ: provider "aks". MachinePool is on by default and no variables are
+# required; credentials come from an AzureClusterIdentity per tenant namespace.
+apiVersion: operator.cluster.x-k8s.io/v1alpha2
+kind: InfrastructureProvider
+metadata:
+  name: azure
+  namespace: capz-system
+spec:
+  # renovate: datasource=docker depName=kubernetes-sigs/cluster-api-provider-azure packageName=registry.k8s.io/cluster-api-azure/cluster-api-azure-controller
+  version: v1.28.1

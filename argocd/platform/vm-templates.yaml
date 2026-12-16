@@ -1,0 +1,24 @@
+# Wave 3: Proxmox VM template jobs (platform/cluster-api/vm-templates).
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: vm-templates
+  namespace: argocd
+  annotations:
+    argocd.argoproj.io/sync-wave: "3"
+spec:
+  project: platform
+  source:
+    repoURL: https://git.example.com/infrastructure/kubernetes.git
+    targetRevision: main
+    path: platform/cluster-api/vm-templates
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: image-builder
+  # Jobs started with "Create Job" are not in Git; Argo CD ignores them (no prune).
+  syncPolicy:
+    automated:
+      selfHeal: true
+      prune: false
+    syncOptions:
+      - ServerSideApply=true

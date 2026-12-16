@@ -1,0 +1,64 @@
+# The TenantCluster operator: CRD, RBAC and Deployment, rendered from its own repo
+# (infrastructure/cluster-provisioner, `make build-installer`) into install.yaml.
+# Release: regenerate install.yaml if the API changed, and bump the tag below.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - install.yaml
+  # registry.example.com requires auth to pull (sealed copy of the registry login).
+  - registry-pull.sealedsecret.yaml
+images:
+  - name: registry.example.com/platform/cluster-provisioner
+    newTag: v0.8.0
+# vcluster settings (chart, storage, resources, sizes): edit vcluster-config.yaml.
+# The generated name carries a content hash, so a change rolls the operator out,
+# and its resync (10 min) re-renders the existing vclusters.
+configMapGenerator:
+  - name: cluster-provisioner-vcluster-config
+    namespace: cluster-provisioner-system
+    files:
+      - vcluster.yaml=vcluster-config.yaml
+patches:
+  - target:
+      kind: Deployment
+      name: cluster-provisioner-controller-manager
+    patch: |
+      - op: add
+        path: /spec/template/spec/containers/0/args/-
+        value: --vcluster-config=/etc/cluster-provisioner/vcluster.yaml
+      # Client cluster APIs at https://api.<cluster>.<client>.example.com:6443
+      # through the platform/tenant-api Gateway (TLS passthrough).
+      - op: add
+        path: /spec/template/spec/containers/0/args/-
+        value: --public-api-domain=example.com
+      # Nightly etcd snapshots of Talos client clusters (02:00 UTC) to the DR
+      # bucket: talos-etcd/<client>/<cluster>/<time>.db, kept 14 days.
+      - op: add
+        path: /spec/template/spec/containers/0/args/-
+        value: --etcd-backup-secret=velero/velero-r2
+      - op: add
+        path: /spec/template/spec/containers/0/args/-
+        value: --etcd-backup-bucket=disaster-recovery
+      - op: add
+        path: /spec/template/spec/containers/0/args/-
+        value: --etcd-backup-endpoint=https://your-r2-account-id.us.r2.cloudflarestorage.com
+      - op: add
+        path: /spec/template/spec/volumes/-
+        value:
+          name: vcluster-config
+          configMap:
+            name: cluster-provisioner-vcluster-config
+      - op: add
+        path: /spec/template/spec/containers/0/volumeMounts/-
+        value:
+          name: vcluster-config
+          mountPath: /etc/cluster-provisioner
+          readOnly: true
+  - target:
+      kind: Deployment
+      name: cluster-provisioner-controller-manager
+    patch: |
+      - op: add
+        path: /spec/template/spec/imagePullSecrets
+        value:
+          - name: registry-pull

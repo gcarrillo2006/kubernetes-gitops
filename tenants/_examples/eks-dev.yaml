@@ -1,0 +1,12 @@
+apiVersion: platform.example.com/v1alpha1
+kind: TenantCluster
+metadata:
+  name: eks-dev
+spec:
+  provider: eks
+  eks:
+    region: eu-west-1
+  workers:
+    - name: general
+      replicas: 2
+      machineType: m6i.large

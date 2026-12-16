@@ -1,0 +1,82 @@
+# ServiceMonitors for components that do not ship one of their own.
+#
+# Convention in this repo: a component's *exposure* (container port, env var,
+# Service) lives with that component's manifest or values file; every
+# hand-written ServiceMonitor lives here, so there is one place that answers
+# "what does Prometheus scrape?".
+#
+# Components NOT in this file because their own chart creates the monitor
+# (see the values files for the flags that enable it):
+#   cilium agent / operator / envoy / hubble  platform/cilium/cilium-values.yaml
+#   cert-manager                              platform/cert-manager/cert-manager-values.yaml
+#   kyverno admission / background /          platform/kyverno/kyverno-values.yaml
+#     reports / cleanup controllers           (alerts: platform/kyverno/kyverno-monitoring.yaml)
+#   topolvm controller / node / lvmd          platform/topolvm/values.yaml
+#   node-feature-discovery                    platform/gpu-operator/node-feature-discovery-values.yaml
+#   nvidia-dcgm-exporter, gpu-operator        platform/gpu-operator/gpu-operator-values.yaml
+#   apiserver, kubelet/cAdvisor, CoreDNS,     platform/monitoring/kube-prometheus-stack-values.yaml
+#   kube-state-metrics, node-exporter
+#
+# Prometheus is configured with serviceMonitorSelectorNilUsesHelmValues: false,
+# so no release label is needed on these objects and they are picked up from
+# any namespace.
+#
+#   kubectl apply -f platform/monitoring/servicemonitors.yaml
+---
+# ExternalDNS (Cloudflare instance). external_dns_registry_errors_total and
+# external_dns_source_errors_total are the ones that matter: a silent failure
+# here means new Gateways/Ingresses stop getting DNS records.
+# Service added in platform/external-dns/externaldns-cloudflare.yaml.
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: external-dns-cloudflare
+  namespace: kube-system
+spec:
+  selector:
+    matchLabels:
+      app: external-dns-cloudflare
+  namespaceSelector:
+    matchNames: [kube-system]
+  endpoints:
+    - port: metrics
+      path: /metrics
+      interval: 60s
+---
+# Private registry. distribution serves these only from its debug listener,
+# enabled via REGISTRY_HTTP_DEBUG_* in platform/registry/registry.yaml.
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: registry
+  namespace: registry
+spec:
+  selector:
+    matchLabels:
+      app: registry
+  namespaceSelector:
+    matchNames: [registry]
+  endpoints:
+    - port: debug
+      path: /metrics
+      interval: 60s
+---
+# vLLM. Already serves Prometheus metrics on its API port with no extra
+# configuration - vllm:num_requests_running, vllm:time_to_first_token_seconds
+# and vllm:gpu_cache_usage_perc are the useful ones, and they pair with the
+# DCGM metrics from the same node.
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: vllm
+  namespace: llm-serving
+spec:
+  selector:
+    matchLabels:
+      app: vllm-architect
+  namespaceSelector:
+    matchNames: [llm-serving]
+  endpoints:
+    - port: architect-api
+      path: /metrics
+      interval: 30s

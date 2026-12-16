@@ -1,0 +1,72 @@
+# Customers, sessions and orders. Two instances on local LVM, WAL and daily
+# base backups to R2 like the other databases.
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: portal-db
+  namespace: infrastructure-portal
+spec:
+  instances: 2
+  imageName: ghcr.io/cloudnative-pg/postgresql:18.7-standard-trixie
+  plugins:
+    - name: barman-cloud.cloudnative-pg.io
+      isWALArchiver: true
+      parameters:
+        barmanObjectName: r2
+  affinity:
+    enablePodAntiAffinity: true
+    podAntiAffinityType: required
+    topologyKey: kubernetes.io/hostname
+    nodeAffinity:
+      preferredDuringSchedulingIgnoredDuringExecution:
+        - weight: 100
+          preference:
+            matchExpressions:
+              - key: nvidia.com/gpu.present
+                operator: NotIn
+                values: ["true"]
+  storage:
+    storageClass: topolvm-provisioner
+    size: 2Gi
+  bootstrap:
+    initdb:
+      database: portal
+      owner: portal
+  resources:
+    requests: { cpu: 50m, memory: 256Mi }
+    limits: { memory: 512Mi }
+---
+apiVersion: barmancloud.cnpg.io/v1
+kind: ObjectStore
+metadata:
+  name: r2
+  namespace: infrastructure-portal
+spec:
+  retentionPolicy: "30d"
+  configuration:
+    destinationPath: s3://disaster-recovery/cnpg/infrastructure-portal
+    endpointURL: https://your-r2-account-id.us.r2.cloudflarestorage.com
+    s3Credentials:
+      accessKeyId: { name: r2-backups, key: ACCESS_KEY_ID }
+      secretAccessKey: { name: r2-backups, key: ACCESS_SECRET_KEY }
+    wal: { compression: gzip, maxParallel: 2 }
+    data: { compression: gzip }
+  instanceSidecarConfiguration:
+    env:
+      - { name: AWS_REQUEST_CHECKSUM_CALCULATION, value: when_required }
+      - { name: AWS_RESPONSE_CHECKSUM_VALIDATION, value: when_required }
+---
+apiVersion: postgresql.cnpg.io/v1
+kind: ScheduledBackup
+metadata:
+  name: portal-db-daily
+  namespace: infrastructure-portal
+spec:
+  schedule: "0 25 3 * * *"
+  immediate: true
+  backupOwnerReference: self
+  cluster:
+    name: portal-db
+  method: plugin
+  pluginConfiguration:
+    name: barman-cloud.cloudnative-pg.io

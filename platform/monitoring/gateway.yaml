@@ -1,0 +1,177 @@
+# External access to the monitoring UIs, using the same pattern as
+# platform/registry/registry.yaml: a Cilium Gateway (GatewayClass "cilium") whose
+# LoadBalancer VIP is BGP-advertised, TLS terminated by cilium-envoy with
+# certificates issued through the letsencrypt-cloudflare DNS-01 ClusterIssuer
+# (platform/cert-manager/cloudflare-issuer.yaml).
+#
+# Three hostnames, deliberately NOT treated the same:
+#
+#   grafana.example.com      - published to public DNS (external-dns
+#                               annotation on the HTTPRoute). Grafana has its
+#                               own login, so this one is safe to resolve
+#                               publicly.
+#   prometheus.example.com   - no external-dns annotation, so no public DNS
+#   alertmanager.example.com   record is created. DNS-01 still issues a valid
+#                               certificate (it proves control of the zone, it
+#                               doesn't need the host to be reachable), so
+#                               these get real TLS while only being reachable
+#                               by pointing at the LAN VIP, e.g. via
+#                               /etc/hosts or an internal DNS override.
+#                               Neither UI authenticates its callers -
+#                               Prometheus exposes every metric in the cluster
+#                               and Alertmanager can silence alerts - so they
+#                               must not be published to the internet.
+#
+# Apply after the helm release exists (the HTTPRoutes reference its Services):
+#   kubectl apply -f platform/monitoring/gateway.yaml
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: monitoring-tls
+  namespace: monitoring
+spec:
+  secretName: monitoring-tls
+  dnsNames:
+    - grafana.example.com
+    - prometheus.example.com
+    - alertmanager.example.com
+    - loki.example.com
+  issuerRef:
+    name: letsencrypt-cloudflare
+    kind: ClusterIssuer
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: monitoring
+  namespace: monitoring
+spec:
+  gatewayClassName: cilium
+  infrastructure:
+    labels:
+      # Matches the Service selector in the CiliumBGPAdvertisement in
+      # platform/cilium/cilium.yaml, so the LoadBalancer IP Cilium allocates here
+      # actually gets advertised over BGP.
+      cilium.io/ingress: "true"
+  listeners:
+    - name: grafana-https
+      protocol: HTTPS
+      port: 443
+      hostname: grafana.example.com
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - name: monitoring-tls
+      allowedRoutes:
+        kinds:
+          - kind: HTTPRoute
+    - name: prometheus-https
+      protocol: HTTPS
+      port: 443
+      hostname: prometheus.example.com
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - name: monitoring-tls
+      allowedRoutes:
+        kinds:
+          - kind: HTTPRoute
+    - name: alertmanager-https
+      protocol: HTTPS
+      port: 443
+      hostname: alertmanager.example.com
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - name: monitoring-tls
+      allowedRoutes:
+        kinds:
+          - kind: HTTPRoute
+    # Loki's push endpoint, for the external etcd hosts (10.10.4.11-13) to
+    # ship their journald into. Like prometheus and alertmanager it gets a
+    # DNS-01 certificate but NO public DNS record - see platform/logging/README.md
+    # for the reachability and authentication caveats, which matter more here
+    # because this one accepts WRITES, not just reads.
+    - name: loki-https
+      protocol: HTTPS
+      port: 443
+      hostname: loki.example.com
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - name: monitoring-tls
+      allowedRoutes:
+        kinds:
+          - kind: HTTPRoute
+---
+# The only route annotated for external-dns: grafana.example.com gets a
+# public A record pointing at this Gateway's VIP.
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: grafana
+  namespace: monitoring
+  annotations:
+    external-dns.alpha.kubernetes.io/cloudflare: "true"
+spec:
+  parentRefs:
+    - name: monitoring
+      sectionName: grafana-https
+  hostnames:
+    - grafana.example.com
+  rules:
+    - backendRefs:
+        - name: kube-prometheus-stack-grafana
+          port: 80
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: prometheus
+  namespace: monitoring
+  # No external-dns annotation on purpose - see the header.
+spec:
+  parentRefs:
+    - name: monitoring
+      sectionName: prometheus-https
+  hostnames:
+    - prometheus.example.com
+  rules:
+    - backendRefs:
+        - name: kube-prometheus-stack-prometheus
+          port: 9090
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: alertmanager
+  namespace: monitoring
+  # No external-dns annotation on purpose - see the header.
+spec:
+  parentRefs:
+    - name: monitoring
+      sectionName: alertmanager-https
+  hostnames:
+    - alertmanager.example.com
+  rules:
+    - backendRefs:
+        - name: kube-prometheus-stack-alertmanager
+          port: 9093
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: loki
+  namespace: monitoring
+  # No external-dns annotation on purpose - see the header.
+spec:
+  parentRefs:
+    - name: monitoring
+      sectionName: loki-https
+  hostnames:
+    - loki.example.com
+  rules:
+    - backendRefs:
+        - name: loki
+          port: 3100
